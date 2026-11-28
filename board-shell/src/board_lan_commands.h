@@ -2,7 +2,61 @@
 #ifndef BOARD_LAN_COMMANDS_H
 #define BOARD_LAN_COMMANDS_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
+
+#define BOARD_LAN_MAX_LINE 192
+#define BOARD_LAN_TERMINAL_REQUEST ":terminal-v1"
+#define BOARD_LAN_TERMINAL_ACK "ZEPHYR TERMINAL 1\r\n"
+
+struct board_lan_line {
+	char text[BOARD_LAN_MAX_LINE];
+	size_t used;
+	bool invalid;
+	bool saw_cr;
+};
+
+enum board_lan_line_result {
+	BOARD_LAN_MORE,
+	BOARD_LAN_EMPTY,
+	BOARD_LAN_LINE,
+	BOARD_LAN_INVALID,
+	BOARD_LAN_TERMINAL,
+};
+
+/* Legacy commands ignore CR; the upgrade requires a byte-exact request plus LF. */
+static inline enum board_lan_line_result board_lan_parse_byte(struct board_lan_line *line,
+							     uint8_t byte)
+{
+	enum board_lan_line_result result;
+
+	if (byte == '\r') {
+		line->saw_cr = true;
+		return BOARD_LAN_MORE;
+	}
+	if (byte != '\n') {
+		if (byte < 32 || byte == 127 || line->used == sizeof(line->text) - 1) {
+			line->invalid = true;
+		} else {
+			line->text[line->used++] = byte;
+		}
+		return BOARD_LAN_MORE;
+	}
+
+	line->text[line->used] = '\0';
+	if (line->invalid) {
+		result = BOARD_LAN_INVALID;
+	} else if (!line->saw_cr && strcmp(line->text, BOARD_LAN_TERMINAL_REQUEST) == 0) {
+		result = BOARD_LAN_TERMINAL;
+	} else {
+		result = line->used ? BOARD_LAN_LINE : BOARD_LAN_EMPTY;
+	}
+	line->used = 0;
+	line->invalid = false;
+	line->saw_cr = false;
+	return result;
+}
 
 /* Shared by the board command registry and the authenticated LAN line console. */
 #define BOARD_LAN_COMMANDS(X)                                                                \
@@ -22,8 +76,11 @@ static inline const char *board_lan_command(const char *line)
 	static const char *const names[] = {BOARD_LAN_COMMANDS(WORD)};
 #undef WORD
 	const char *first = line + strspn(line, " ");
+	size_t first_len = strcspn(first, " ");
 
-	if (strncmp(first, "help", 4) == 0 && first[4 + strspn(first + 4, " ")] == '\0') {
+	if (((first_len == 4 && memcmp(first, "help", 4) == 0) ||
+	     (first_len == 5 && memcmp(first, "board", 5) == 0)) &&
+	    first[first_len + strspn(first + first_len, " ")] == '\0') {
 		return "board --help";
 	}
 	if (strncmp(first, "board ", 6) != 0) {

@@ -1,4 +1,4 @@
-"""Start pySerial in a real Windows VT console for the Zephyr USB shell."""
+"""Start a direct, LF-mode pySerial terminal in a real Windows VT console."""
 import argparse
 from contextlib import contextmanager
 import ctypes
@@ -41,10 +41,13 @@ def vt_console():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('port')
+    parser.add_argument('baud', nargs='?', type=int, default=115200)
     args = parser.parse_args()
+    if args.baud <= 0:
+        parser.error('baud must be positive')
     # Zephyr accepts LF. pySerial's CR mode would also rewrite incoming CR to LF.
     # Direct mode preserves ESC and CR on receive, including across UTF-8 reads.
-    sys.argv[1:] = ['--dtr', '0', '--rts', '0', '--filter', 'direct', '--eol', 'LF', args.port, '115200']
+    sys.argv[1:] = ['--dtr', '0', '--rts', '0', '--filter', 'direct', '--eol', 'LF', '--', args.port, str(args.baud)]
     try:
         with vt_console():
             miniterm.main()

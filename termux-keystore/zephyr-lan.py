@@ -137,22 +137,41 @@ def enroll(host, interface):
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--host', type=IPv4Address, help='override DHCP address for this run')
+    p.add_argument('--host', type=IPv4Address, help='board IPv4 (default: enrolled address)')
+    p.add_argument('--port', type=int, default=zephyr_wifi.DEFAULT_PORT)
+    p.add_argument('--interface', help='bind to this local interface instead of the enrolled interface')
+    p.add_argument('--mode', choices=('zephyr', 'legacy', 'raw'), default='zephyr',
+                   help='legacy: line editor; raw: TLS terminal from byte zero without Zephyr negotiation')
+    p.add_argument('--psk-file', type=Path, help='explicit encrypted PSK file required for a different endpoint')
+    p.add_argument('--psk-identity', type=zephyr_wifi.parse_identity, help='public identity for --psk-file')
     p.add_argument('--command', action='append', help='send one line; repeat for more commands')
     p.add_argument('--enroll', metavar='INTERFACE', help=argparse.SUPPRESS)
     args = p.parse_args()
+    if not 1 <= args.port <= 65535:
+        p.error('port must be 1-65535')
+    if args.psk_identity is not None and args.psk_file is None:
+        p.error('--psk-identity requires --psk-file')
+    if args.mode == 'raw' and (args.command is not None or not (sys.stdin.isatty() and sys.stdout.isatty())):
+        p.error('raw mode requires interactive stdin and stdout; omit --command')
     try:
         if args.enroll is not None:
             if args.host is None or args.command is not None or sys.stdin.isatty():
                 p.error('setup requires a board address and private input supplied by the installer')
+            if (args.port != zephyr_wifi.DEFAULT_PORT or args.mode != 'zephyr'
+                    or args.interface is not None or args.psk_file is not None):
+                p.error('setup cannot be combined with endpoint or session overrides')
             enroll(args.host, args.enroll)
         else:
             profile = read_profile()
             host = args.host or profile['host']
-            interface = live_interface(profile['interface'], host)
-            key = keytool('open', profile['sealed'])
-            zephyr_wifi.session(SimpleNamespace(host=str(host), port=2323, timeout=8,
-                                               lan_interface=interface, command=args.command), key)
+            if args.psk_file is None and (host != profile['host'] or args.port != zephyr_wifi.DEFAULT_PORT):
+                raise ValueError('The enrolled PSK is restricted to its enrolled IP and TCP port 2323; supply --psk-file for a different endpoint.')
+            interface = live_interface(args.interface or profile['interface'], host)
+            key = (zephyr_wifi.load_psk(args.psk_file) if args.psk_file is not None
+                   else keytool('open', profile['sealed']))
+            zephyr_wifi.session(SimpleNamespace(host=str(host), port=args.port, timeout=8,
+                                               lan_interface=interface, command=args.command, mode=args.mode,
+                                               psk_identity=args.psk_identity or zephyr_wifi.IDENTITY), key)
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         print(f'zephyr-lan: {e}', file=sys.stderr)

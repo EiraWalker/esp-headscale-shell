@@ -20,6 +20,7 @@
     "license": "MIT",
     "version": "0.2.0",
     "commit": "64de2c43f2ca8952533e8e73aa5dc30756564b02",
+    "termux_miniterm_commit": "6cec3752b60cb93c51d6d85a04fbe7ae434b311f",
     "android_sdk_platform": 36,
     "android_build_tools": "36.0.0"
   }

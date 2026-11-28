@@ -1,4 +1,4 @@
-"""Line-oriented Zephyr shell over TLS 1.2 (external PSK, no plaintext mode)."""
+"""Zephyr shell and native terminal over TLS 1.2 with an external PSK."""
 
 import argparse
 import getpass
@@ -8,6 +8,7 @@ from ipaddress import IPv4Address, IPv4Interface
 import os
 import pathlib
 import re
+import select
 import socket
 import ssl
 import stat
@@ -17,6 +18,10 @@ import warnings
 IDENTITY = "zephyr-shell"  # Public TLS key selector, not a username/password.
 CIPHER = "PSK-AES128-GCM-SHA256"
 PROMPT = b"zephyr> "
+DEFAULT_PORT = 2323
+TERMINAL_ACK = b"ZEPHYR TERMINAL 1\r\n"
+LEGACY_REPLY = b"Command not available over TLS; type help\r\n" + PROMPT
+LEGACY_NOTICE = "Board firmware does not support the native TLS terminal; update it, or use --mode legacy / --command for line mode."
 KEY_FILE_MAGIC = b"zephyr-psk-aesgcm-v1\0"
 PBKDF2_ITERATIONS = 600_000
 SALT_LENGTH = 16
@@ -39,6 +44,12 @@ def decode_psk(text):
     if not re.fullmatch(r"(?:[a-fA-F0-9]{2}){16,64}", text):
         raise ValueError("expected 16-64 key bytes encoded as hexadecimal without spaces")
     return bytes.fromhex(text)
+
+
+def parse_identity(text):
+    if not text or '\0' in text or len(text.encode('utf-8')) > 128:
+        raise argparse.ArgumentTypeError('PSK identity must be 1-128 UTF-8 bytes and contain no NUL')
+    return text
 
 
 def key_file_crypto():
@@ -109,14 +120,14 @@ def load_psk(path):
         raise ValueError("key file authentication failed (wrong passphrase or damaged file)") from exc
 
 
-def tls_context(psk):
+def tls_context(psk, identity=IDENTITY):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     # This specific PSK-only suite authenticates the peer without a certificate.
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.set_ciphers(CIPHER)
-    ctx.set_psk_client_callback(lambda _hint: (IDENTITY, psk))
+    ctx.set_psk_client_callback(lambda _hint: (identity, psk))
     return ctx
 
 
@@ -175,13 +186,181 @@ def interactive_commands():
             return
 
 
+def negotiate_terminal(tls):
+    """After the initial prompt, return prefetched native bytes or None for old firmware."""
+    tls.sendall(b":terminal-v1\n")
+    reply = b""
+    while chunk := tls.recv(4096):
+        reply += chunk
+        if reply.startswith(TERMINAL_ACK):
+            return reply[len(TERMINAL_ACK):]
+        if reply == LEGACY_REPLY:
+            return None
+        if not (TERMINAL_ACK.startswith(reply) or LEGACY_REPLY.startswith(reply)):
+            raise ValueError("unexpected Zephyr terminal negotiation response")
+    raise ConnectionError("board closed during terminal negotiation")
+
+
+class TerminalKeys:
+    """Apply local terminal key conventions only outside bracketed paste."""
+    def __init__(self):
+        self.paste = False
+        self.matched = 0
+
+    def encode(self, data):
+        outgoing = bytearray()
+        for byte in data:
+            if not self.paste:
+                if byte == 0x1d:
+                    return bytes(outgoing), True
+                # Match direct/LF miniterm: Backspace is BS and Enter is LF.
+                if byte == 0x7f:
+                    byte = 0x08
+                elif byte == 13:
+                    byte = 10
+            marker = b'\x1b[201~' if self.paste else b'\x1b[200~'
+            if byte == marker[self.matched]:
+                self.matched += 1
+                if self.matched == len(marker):
+                    self.paste = not self.paste
+                    self.matched = 0
+            else:
+                self.matched = int(byte == 0x1b)
+            outgoing.append(byte)
+        return bytes(outgoing), False
+
+
+def relay_terminal(tls, initial, write, *, input_fd=None, poll_input=None):
+    """Run the terminal with one SSL owner and bounded queued input.
+
+    POSIX input is selectable. Win32 console input is polled by the same owner
+    so remote EOF never leaves a blocked reader competing with the parent shell.
+    """
+    original_timeout = tls.gettimeout()
+    try:
+        tls.setblocking(False)
+        write(initial)
+        keys = TerminalKeys()
+        queued = bytearray()
+        sending = b""
+        write_wait = None
+        read_on_write = False
+        while True:
+            readers = [] if input_fd is None else [input_fd]
+            if write_wait == 'read' or (write_wait is None and not read_on_write):
+                readers.append(tls)
+            want_write = read_on_write or ((sending or queued) and write_wait != 'read')
+            buffered = write_wait is None and not read_on_write and tls.pending() > 0
+            timeout = 0 if buffered else .02 if poll_input is not None else None
+            readable, writable, _ = select.select(readers, [tls] if want_write else [], [], timeout)
+
+            # Keep watching local input even during SSL retry. An explicit
+            # exit (or stdin EOF) never waits for the blocked TLS operation.
+            exiting = False
+            if input_fd in readable:
+                data = os.read(input_fd, 4096)
+                exiting = not data
+            else:
+                data = poll_input() if poll_input is not None else b""
+            if data:
+                data, exiting = keys.encode(data)
+            if exiting and (write_wait is not None or read_on_write):
+                return
+            if len(sending) + len(queued) + len(data) > 64 * 1024:
+                if exiting:
+                    return
+                # Don't truncate a command or drop a bracketed-paste delimiter
+                # and then continue sending as if the stream were still intact.
+                raise ConnectionError('terminal input buffer is full; peer is not keeping up')
+            queued.extend(data)
+
+            if not exiting and write_wait is None and (tls in readable or buffered or (read_on_write and writable)):
+                try:
+                    data = tls.recv(4096)
+                except ssl.SSLWantReadError:
+                    read_on_write = False
+                except ssl.SSLWantWriteError:
+                    read_on_write = True
+                else:
+                    if not data:
+                        return
+                    read_on_write = False
+                    write(data)
+
+            if (read_on_write or (write_wait == 'read' and tls not in readable)
+                    or (write_wait == 'write' and tls not in writable)):
+                continue
+            while sending or queued:
+                if not sending:
+                    sending = bytes(queued[:4096])
+                    del queued[:len(sending)]
+                # A WANT_* retry must use the same bytes, even if more
+                # keystrokes were queued while the socket was blocked.
+                try:
+                    count = tls.send(sending)
+                except ssl.SSLWantReadError:
+                    write_wait = 'read'
+                    break
+                except ssl.SSLWantWriteError:
+                    write_wait = 'write'
+                    break
+                except ssl.SSLZeroReturnError:
+                    return
+                if not count:
+                    return
+                sending = sending[count:]
+                write_wait = None
+                if not exiting:
+                    break  # Give inbound data and console input another turn.
+            if exiting:
+                return  # Best-effort nonblocking send of bytes before Ctrl+].
+    finally:
+        tls.settimeout(original_timeout)
+
+
+def posix_terminal(tls, initial):
+    import termios
+    import tty
+
+    def write(data):
+        if data:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    print("[TLS PSK terminal; Ctrl+] exits]", file=sys.stderr, flush=True)
+    try:
+        # Keep typeahead and disable both kernel editing and output CR/LF conversion.
+        tty.setraw(fd, termios.TCSANOW)
+        relay_terminal(tls, initial, write, input_fd=fd)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, original)
+
+
 def session(args, psk):
     interactive = args.command is None and sys.stdin.isatty() and sys.stdout.isatty()
+    # The pre-upgrade Keystore launcher supplies no mode. It must keep working
+    # while the module is replaced first; current entry points pass mode explicitly.
+    mode = getattr(args, 'mode', 'legacy')
+    raw = mode == 'raw'
+    if raw and not interactive:
+        raise ValueError("raw TLS mode requires interactive stdin and stdout; omit --command")
     with connect(args) as sock:
-        with tls_context(psk).wrap_socket(sock) as tls:
+        with tls_context(psk, getattr(args, 'psk_identity', IDENTITY)).wrap_socket(sock) as tls:
             if tls.version() != "TLSv1.2" or tls.cipher()[0] != CIPHER:
                 raise ValueError("unexpected TLS version or cipher; no commands sent")
+            if raw:
+                posix_terminal(tls, b"")
+                return
+            read_prompt(tls, display_prompt=not interactive)
             if interactive:
+                if mode == 'zephyr':
+                    initial = negotiate_terminal(tls)
+                    if initial is None:
+                        raise ValueError(LEGACY_NOTICE)
+                    posix_terminal(tls, initial)
+                    return
                 try:
                     import readline
                 except ImportError:
@@ -194,7 +373,6 @@ def session(args, psk):
                 commands = (line.rstrip("\r\n") for line in sys.stdin)
             else:
                 commands = args.command
-            read_prompt(tls, display_prompt=not interactive)
             for command in commands:
                 data = command.encode('utf-8')
                 if len(data) > 191 or any(c < 32 or c == 127 for c in data):
@@ -208,7 +386,10 @@ def main(argv=None):
     parser.add_argument("--host", help="board's LAN IP or hostname (required to connect)")
     parser.add_argument("--lan-interface", nargs=2, metavar=('NAME', 'SOURCE/PREFIX'),
                         help="confine this socket to the named interface and local IPv4 subnet")
-    parser.add_argument("--port", type=int, default=2323)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--mode", choices=("zephyr", "legacy", "raw"), default="zephyr",
+                        help="legacy: line editor; raw: TLS terminal from byte zero without Zephyr negotiation")
+    parser.add_argument('--psk-identity', type=parse_identity, default=IDENTITY, help='public TLS PSK identity')
     parser.add_argument("--timeout", type=float, default=10.0, help="I/O timeout in seconds (default 10)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--psk-file", type=pathlib.Path, help="encrypted PSK file; prompts for passphrase")
@@ -221,6 +402,8 @@ def main(argv=None):
         parser.error("--host is required to connect (no default address)")
     if not 1 <= args.port <= 65535 or not 0 < args.timeout <= 3600:
         parser.error("port must be 1-65535 and timeout must be positive and at most 3600 seconds")
+    if args.mode == 'raw' and (args.command is not None or not (sys.stdin.isatty() and sys.stdout.isatty())):
+        parser.error('raw mode requires interactive stdin and stdout; omit --command')
     try:
         if args.encrypt_psk is not None:
             save_psk(args.encrypt_psk)

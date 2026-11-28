@@ -5,6 +5,58 @@
 
 #include "board_lan_commands.h"
 
+static int check_line_protocol(void)
+{
+	static const struct {
+		const char *prefix;
+		size_t prefix_len;
+		const char *tail;
+		enum board_lan_line_result expected;
+	} cases[] = {
+		{ ":ter", 4, "minal-v1\n\x1b[A\t\r\b", BOARD_LAN_TERMINAL },
+		{ "", 0, ":terminal-v1\n", BOARD_LAN_TERMINAL },
+		{ ":terminal-v1", 12, "\r\n", BOARD_LAN_LINE },
+		{ ":ter\r", 5, "minal-v1\n", BOARD_LAN_LINE },
+		{ " :ter", 5, "minal-v1\n", BOARD_LAN_LINE },
+		{ ":terminal-v1", 12, " \n", BOARD_LAN_LINE },
+		{ ":terminal-v1\0", 13, "\n", BOARD_LAN_INVALID },
+		{ "", 0, "board status\r\n", BOARD_LAN_LINE },
+		{ "", 0, "\r\n", BOARD_LAN_EMPTY },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+		struct board_lan_line line = {0};
+		enum board_lan_line_result result = BOARD_LAN_MORE;
+		const char *p = cases[i].tail;
+
+		for (size_t j = 0; j < cases[i].prefix_len; j++) {
+			if (board_lan_parse_byte(&line, cases[i].prefix[j]) != BOARD_LAN_MORE) {
+				return EXIT_FAILURE;
+			}
+		}
+		while (*p && result == BOARD_LAN_MORE) {
+			result = board_lan_parse_byte(&line, *p++);
+		}
+		if (result != cases[i].expected || (i == 0 && strcmp(p, "\x1b[A\t\r\b"))) {
+			fprintf(stderr, "Wrong line result or unread suffix in case %zu\n", i);
+			return EXIT_FAILURE;
+		}
+	}
+	struct board_lan_line line = {0};
+
+	for (size_t i = 0; i < BOARD_LAN_MAX_LINE; i++) {
+		if (board_lan_parse_byte(&line, 'x') != BOARD_LAN_MORE) {
+			return EXIT_FAILURE;
+		}
+	}
+	if (board_lan_parse_byte(&line, '\n') != BOARD_LAN_INVALID ||
+	    board_lan_parse_byte(&line, '\n') != BOARD_LAN_EMPTY) {
+		return EXIT_FAILURE;
+	}
+	puts("LAN protocol: exact upgrade, unread suffix, legacy CRLF, and oversized reset passed");
+	return EXIT_SUCCESS;
+}
+
 int main(void)
 {
 	static const struct {
@@ -44,7 +96,8 @@ int main(void)
 		{ "net iface", NULL },
 		{ "help board provision", NULL },
 		{ "board --help provision", NULL },
-		{ "board", NULL },
+		{ "board", "board --help" },
+		{ "  board  ", "board --help" },
 		{ "", NULL },
 	};
 
@@ -59,5 +112,5 @@ int main(void)
 		}
 	}
 	printf("LAN command policy: %zu cases passed\n", sizeof(cases) / sizeof(*cases));
-	return EXIT_SUCCESS;
+	return check_line_protocol();
 }

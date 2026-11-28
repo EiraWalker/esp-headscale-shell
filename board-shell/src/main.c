@@ -21,8 +21,14 @@
 #define PSK_TAG 1
 #define PSK_LEN 32
 #define MAX_FRAME (2 + 32 + 63 + PSK_LEN)
-#define MAX_COMMAND 192
 #define TLS_PSK_AES128_GCM_SHA256 0x00A8
+#define LAN_RX_SIZE 128
+#define LEGACY_LINE_TIMEOUT_SEC 35
+#define TERMINAL_TX_SIZE 512
+#define TERMINAL_TX_TIMEOUT_SEC 2
+#define TERMINAL_POLL_MS 10
+
+BUILD_ASSERT(IS_ENABLED(CONFIG_SHELL_AUTOSTART));
 
 static uint8_t ssid[32];
 static uint8_t password[63];
@@ -127,16 +133,19 @@ static int cmd_set(const struct shell *sh, size_t argc, char **argv)
 	}
 	k_mutex_lock(&value_lock, K_FOREVER);
 	strcpy(value, argv[1]);
-	shell_print(sh, "VALUE %s", value);
 	k_mutex_unlock(&value_lock);
+	shell_print(sh, "VALUE %s", argv[1]);
 	return 0;
 }
 
 static int cmd_get(const struct shell *sh, size_t argc, char **argv)
 {
+	char snapshot[sizeof(value)];
+
 	k_mutex_lock(&value_lock, K_FOREVER);
-	shell_print(sh, "VALUE %s", value);
+	strcpy(snapshot, value);
 	k_mutex_unlock(&value_lock);
+	shell_print(sh, "VALUE %s", snapshot);
 	return 0;
 }
 
@@ -205,8 +214,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(board_cmds,
 #undef BOARD_SUBCOMMAND
 SHELL_CMD_REGISTER(board, &board_cmds, "ESP32-S3 board commands", NULL);
 
-static int send_all(int fd, const char *buf, size_t len)
+static int send_all(int fd, const void *data, size_t len)
 {
+	const uint8_t *buf = data;
+
 	while (len) {
 		ssize_t n = zsock_send(fd, buf, len, 0);
 
@@ -219,18 +230,200 @@ static int send_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
+/* Only the shell thread uses the socket once the legacy server sends the ACK.
+ * These buffers coalesce per-keystroke shell writes without changing bytes.
+ */
+struct terminal_transport {
+	int fd;
+	shell_transport_handler_t notify;
+	const struct shell *shell;
+	uint8_t rx[LAN_RX_SIZE];
+	uint8_t tx[TERMINAL_TX_SIZE];
+	size_t rx_pos, rx_len, tx_len;
+	bool ended;
+};
+
+static struct terminal_transport terminal;
+static K_SEM_DEFINE(terminal_ended, 0, 1);
+
+static int terminal_init(const struct shell_transport *transport, const void *config,
+			 shell_transport_handler_t handler, void *context)
+{
+	struct terminal_transport *t = transport->ctx;
+
+	ARG_UNUSED(config);
+	t->notify = handler;
+	t->shell = context;
+	return 0;
+}
+
+static int terminal_uninit(const struct shell_transport *transport)
+{
+	ARG_UNUSED(transport);
+	return 0;
+}
+
+static int terminal_enable(const struct shell_transport *transport, bool blocking_tx)
+{
+	ARG_UNUSED(transport);
+	ARG_UNUSED(blocking_tx);
+	return 0;
+}
+
+static void terminal_end(struct terminal_transport *t)
+{
+	t->ended = true;
+	k_sem_give(&terminal_ended);
+}
+
+static void terminal_flush(struct terminal_transport *t)
+{
+	if (t->tx_len && !t->ended && send_all(t->fd, t->tx, t->tx_len)) {
+		terminal_end(t);
+	}
+	t->tx_len = 0;
+}
+
+static int terminal_write(const struct shell_transport *transport, const void *data,
+			  size_t length, size_t *count)
+{
+	struct terminal_transport *t = transport->ctx;
+	const uint8_t *bytes = data;
+
+	/* Zephyr asserts successful transport writes. On failure the session ends
+	 * and any further output is discarded until the shell thread is joined.
+	 */
+	*count = length;
+	while (length && !t->ended) {
+		size_t n = MIN(length, sizeof(t->tx) - t->tx_len);
+
+		memcpy(t->tx + t->tx_len, bytes, n);
+		t->tx_len += n;
+		bytes += n;
+		length -= n;
+		if (t->tx_len == sizeof(t->tx)) {
+			terminal_flush(t);
+		}
+	}
+	return 0;
+}
+
+static int terminal_read(const struct shell_transport *transport, void *data,
+			 size_t length, size_t *count)
+{
+	struct terminal_transport *t = transport->ctx;
+
+	*count = 0;
+	/* shell_start flushes RX before becoming active; keep the upgrade suffix. */
+	if (t->ended || !shell_ready(t->shell)) {
+		return 0;
+	}
+	if (t->rx_pos == t->rx_len) {
+		/* Send results before reading EOF/close_notify. Pinned sockets_tls
+		 * refuses sends after processing close_notify on TLS 1.2 streams.
+		 * This also delivers the VT100 query before resize waits for a reply.
+		 */
+		terminal_flush(t);
+		if (t->ended) {
+			return 0;
+		}
+		ssize_t n = zsock_recv(t->fd, t->rx, sizeof(t->rx), ZSOCK_MSG_DONTWAIT);
+
+		if (n <= 0) {
+			/* No data is normal while a user pauses editing. */
+			if (n == 0 || errno != EAGAIN) {
+				terminal_end(t);
+			}
+			return 0;
+		}
+		t->rx_pos = 0;
+		t->rx_len = n;
+	}
+	*count = MIN(length, t->rx_len - t->rx_pos);
+	memcpy(data, t->rx + t->rx_pos, *count);
+	t->rx_pos += *count;
+	return 0;
+}
+
+static void terminal_update(const struct shell_transport *transport)
+{
+	terminal_flush(transport->ctx);
+}
+
+static const struct shell_transport_api terminal_api = {
+	.init = terminal_init,
+	.uninit = terminal_uninit,
+	.enable = terminal_enable,
+	.write = terminal_write,
+	.read = terminal_read,
+	.update = terminal_update,
+};
+
+static const struct shell_transport terminal_iface = { .api = &terminal_api, .ctx = &terminal };
+SHELL_DEFINE(shell_tls, CONFIG_SHELL_PROMPT_UART, &terminal_iface, 0, 0, SHELL_FLAG_OLF_CRLF);
+
+static void serve_terminal(int fd, const uint8_t *prefetch, size_t len)
+{
+	static const struct shell_backend_config_flags flags = SHELL_DEFAULT_BACKEND_CONFIG_FLAGS;
+	const struct zsock_timeval timeout = { .tv_sec = TERMINAL_TX_TIMEOUT_SEC };
+	static const char ack[] = BOARD_LAN_TERMINAL_ACK;
+
+	if (zsock_setsockopt(fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_SNDTIMEO,
+			    &timeout, sizeof(timeout)) < 0 ||
+	    send_all(fd, ack, sizeof(ack) - 1)) {
+		return;
+	}
+	k_sem_reset(&terminal_ended);
+	terminal.fd = fd;
+	memcpy(terminal.rx, prefetch, len);
+	terminal.rx_len = len;
+	if (!shell_init(&shell_tls, NULL, flags, false, 0)) {
+		/* Kick the editor periodically without racing its TLS socket I/O. */
+		do {
+			terminal.notify(SHELL_TRANSPORT_EVT_RX_RDY, (void *)terminal.shell);
+		} while (k_sem_take(&terminal_ended, K_MSEC(TERMINAL_POLL_MS)) != 0);
+		/* Uninit purges history. Join before the server can close/reuse fd. */
+		shell_uninit(&shell_tls, NULL);
+		k_thread_join(shell_tls.thread, K_FOREVER);
+	}
+	wipe(&terminal, sizeof(terminal));
+}
+
 static int send_prompt(int fd)
 {
 	return send_all(fd, "zephyr> ", 8);
 }
 
-static void serve_client(int fd)
+static int serve_line(int fd, const struct board_lan_line *line, enum board_lan_line_result result)
 {
 	const struct shell *sh = shell_backend_dummy_get_ptr();
-	char input[128], line[MAX_COMMAND];
-	size_t used = 0;
-	bool invalid = false;
-	struct zsock_timeval timeout = { .tv_sec = 35 };
+	static const char invalid[] = "Invalid or oversized command\r\n";
+	static const char unavailable[] = "Command not available over TLS; type help\r\n";
+	const char *command;
+	const char *out;
+	size_t count;
+
+	if (result == BOARD_LAN_EMPTY) {
+		return 0;
+	}
+	if (result == BOARD_LAN_INVALID) {
+		return send_all(fd, invalid, sizeof(invalid) - 1);
+	}
+	command = board_lan_command(line->text);
+	if (!command) {
+		return send_all(fd, unavailable, sizeof(unavailable) - 1);
+	}
+	shell_backend_dummy_clear_output(sh);
+	(void)shell_execute_cmd(sh, command);
+	out = shell_backend_dummy_get_output(sh, &count);
+	return send_all(fd, out, count);
+}
+
+static void serve_client(int fd)
+{
+	uint8_t input[LAN_RX_SIZE];
+	struct board_lan_line line = {0};
+	const struct zsock_timeval timeout = { .tv_sec = LEGACY_LINE_TIMEOUT_SEC };
 
 	if (zsock_setsockopt(fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
 	    zsock_setsockopt(fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
@@ -245,51 +438,16 @@ static void serve_client(int fd)
 			return;
 		}
 		for (ssize_t i = 0; i < n; i++) {
-			uint8_t c = (uint8_t)input[i];
+			enum board_lan_line_result result = board_lan_parse_byte(&line, input[i]);
 
-			if (c == '\r') {
+			if (result == BOARD_LAN_MORE) {
 				continue;
 			}
-			if (c != '\n') {
-				if (c < 32 || c == 127 || used == sizeof(line) - 1) {
-					invalid = true;
-				} else {
-					line[used++] = c;
-				}
-				continue;
+			if (result == BOARD_LAN_TERMINAL) {
+				serve_terminal(fd, input + i + 1, n - i - 1);
+				return;
 			}
-			if (invalid) {
-				static const char msg[] = "Invalid or oversized command\r\n";
-
-				if (send_all(fd, msg, sizeof(msg) - 1)) {
-					return;
-				}
-			} else if (used) {
-				const char *command;
-
-				line[used] = 0;
-				command = board_lan_command(line);
-				if (command) {
-					size_t count;
-					const char *out;
-
-					shell_backend_dummy_clear_output(sh);
-					(void)shell_execute_cmd(sh, command);
-					out = shell_backend_dummy_get_output(sh, &count);
-					if (send_all(fd, out, count)) {
-						return;
-					}
-				} else {
-					static const char msg[] = "Command not available over TLS; type help\r\n";
-
-					if (send_all(fd, msg, sizeof(msg) - 1)) {
-						return;
-					}
-				}
-			}
-			used = 0;
-			invalid = false;
-			if (send_prompt(fd)) {
+			if (serve_line(fd, &line, result) || send_prompt(fd)) {
 				return;
 			}
 		}

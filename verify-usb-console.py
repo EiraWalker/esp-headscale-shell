@@ -24,6 +24,7 @@ class ConsoleRendering(unittest.TestCase):
             terminal = PtyProcess.spawn([
                 shutil.which('pwsh') or 'pwsh', '-NoLogo', '-NoProfile', '-File',
                 str(ROOT / 'zephyr-shell.ps1'), 'usb', '-Port', f'socket://127.0.0.1:{port}',
+                '-Baud', '57600',
             ], dimensions=(30, 100), backend=Backend.ConPTY)
             self.addCleanup(terminal.close, True)
 
@@ -58,7 +59,11 @@ class ConsoleRendering(unittest.TestCase):
 
             with server.accept()[0] as board:
                 board.settimeout(5)
-                shows(lambda view: any('Miniterm on' in row for row in view))
+                shows(lambda view: any('Miniterm on' in row and '57600' in row for row in view))
+                board.settimeout(.25)
+                with self.assertRaises(TimeoutError):
+                    board.recv(1)  # Opening the terminal does not inject Enter.
+                board.settimeout(5)
                 board.sendall(b'\r\nzephyr> ')
                 shows(lambda view: 'zephyr>' in view)
                 terminal.write('bix')
@@ -77,6 +82,15 @@ class ConsoleRendering(unittest.TestCase):
                 self.assertFalse(any('␛' in row for row in rows()))
                 terminal.write('\r')
                 self.assertEqual(board.recv(1), b'\n')
+                for key in ('\t', '\x1b[A', '\x1b[D'):
+                    terminal.write(key)
+                    expected = key.encode('ascii')
+                    actual = bytearray()
+                    while len(actual) < len(expected):
+                        data = board.recv(len(expected) - len(actual))
+                        self.assertTrue(data, 'Serial fixture closed before the key arrived')
+                        actual.extend(data)
+                    self.assertEqual(actual, expected)
                 board.sendall(b'\r\nfirst row\r\nsecond row\r\n')
                 shows(lambda view: 'second row' in view)
                 self.assertEqual(rows().index('second row'), rows().index('first row') + 1)
