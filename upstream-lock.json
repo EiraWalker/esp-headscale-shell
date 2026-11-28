@@ -1,0 +1,26 @@
+{
+  "zephyr": {
+    "repository": "https://github.com/zephyrproject-rtos/zephyr.git",
+    "tag": "v4.5.0",
+    "commit": "41d10b59730406bbab4ca9f1fbbe9e96aafb4966",
+    "sdk": "1.0.1",
+    "cmake": "4.3.4",
+    "board": "esp32s3_devkitc/esp32s3/procpu",
+    "workspace_subtrees": {
+      "modules/hal/espressif": "cc81db00233af6020f2fea9fbb0d0098fb3d0d86",
+      "modules/lib/hostap": "33921a8a77c56bddfe196a11935009cededc3bb3",
+      "modules/lib/picolibc": "01254932e8e81085817ed61fd858648584ffe37c",
+      "modules/crypto/mbedtls": "c43f34b93797e81fd0257c30004dcd0ae332ae51",
+      "modules/crypto/tf-psa-crypto": "765af96a20a2b408474dcd950372ba9af4d26b62",
+      "modules/crypto/tf-psa-crypto-drivers": "edb74a92e602cd21a218836aff41a0600229978c"
+    }
+  },
+  "android_usb_serial_bridge": {
+    "repository": "https://github.com/EiraWalker/android-usb-serial-bridge.git",
+    "license": "MIT",
+    "version": "0.2.0",
+    "commit": "64de2c43f2ca8952533e8e73aa5dc30756564b02",
+    "android_sdk_platform": 36,
+    "android_build_tools": "36.0.0"
+  }
+}

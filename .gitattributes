@@ -1,0 +1,5 @@
+# Deployment verifies exact bytes, including launchers and script fixtures.
+* -text
+*.bin binary
+*.apk binary
+*.jar binary

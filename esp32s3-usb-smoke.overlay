@@ -1,0 +1,37 @@
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&flash0 {
+	reg = <0x0 DT_SIZE_M(16)>;
+	ranges = <0x0 0x0 DT_SIZE_M(16)>;
+	/delete-node/ partitions;
+};
+
+#include <espressif/partitions_0x0_amp_16M.dtsi>
+
+&uart0 {
+	status = "disabled";
+};
+
+&gpio0 {
+	status = "disabled";
+};
+
+&gpio1 {
+	status = "disabled";
+};
+
+/ {
+	aliases {
+		/delete-property/ sw0;
+	};
+	/delete-node/ buttons;
+};

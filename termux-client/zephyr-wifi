@@ -1,0 +1,9 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+: "${PREFIX:?Run this command inside Termux}"
+lib="$PREFIX/share/zephyr-termux"
+command -v "$PREFIX/bin/python3" >/dev/null || {
+    printf '%s\n' 'zephyr-wifi: Python missing; install the official Termux python package.' >&2
+    exit 1
+}
+exec "$PREFIX/bin/python3" -I "$lib/zephyr_wifi.py" "$@"
