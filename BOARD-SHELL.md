@@ -10,6 +10,8 @@
 
 USB uses the native USB Serial/JTAG COM port (`COM3` at verification). Use `Ctrl+]` to exit the serial terminal. The Wi-Fi client is line oriented; use `:quit` to exit. The board accepts one active Wi-Fi shell client at a time. USB can still be used at the same time.
 
+Run the interactive USB command in a Windows console, such as Windows Terminal, not through an output pipe. Reopen the USB session after launcher changes. The Windows launcher passes VT control sequences through unchanged so cursor movements and Backspace redraw the line instead of printing `␛[`. For a board-free check, run `verify-usb-console.py` with the optional `pywinpty` and `pyte` test dependencies.
+
 Board commands: `help`, `board status`, `board ping TOKEN`, `board set "some text"`, and `board get`. The text is volatile, shared by USB and Wi-Fi. Wi-Fi connections use TLS 1.2 with a separately generated random 32-byte pre-shared key; they do not use the router password as the shell key. Port 2323 is not Telnet. Never forward it to the Internet.
 
 ## Startup and credentials

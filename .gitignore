@@ -8,6 +8,8 @@
 !/upstream-lock.json
 !/Initialize-ZephyrLan.ps1
 !/zephyr-shell.ps1
+!/zephyr-usb-terminal.py
+!/verify-usb-console.py
 !/zephyr-board.py
 !/build-board-shell.cmd
 !/build-usb-smoke.cmd

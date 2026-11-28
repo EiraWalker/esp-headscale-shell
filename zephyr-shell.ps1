@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $pythonVenv = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $client = Join-Path $PSScriptRoot 'zephyr-board.py'
 switch ($Transport) {
-    usb { & $pythonVenv -m serial.tools.miniterm --dtr 0 --rts 0 --eol CR $Port 115200 }
+    usb { & $pythonVenv -X utf8 (Join-Path $PSScriptRoot 'zephyr-usb-terminal.py') $Port }
     provision { & $pythonVenv $client provision --port $Port }
     lan {
         $python = 'E:\AI-Agent\Hermes\tools\python-3.14.9+20261021-win32-x64\python3.exe'
