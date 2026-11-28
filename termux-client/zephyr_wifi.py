@@ -120,16 +120,26 @@ def tls_context(psk):
     return ctx
 
 
-def read_prompt(tls):
-    tail = b""
+def read_prompt(tls, *, display_prompt=True):
+    pending = b""
+    keep = len(PROMPT) + 1
     while chunk := tls.recv(4096):
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
-        combined = tail + chunk
-        if combined == PROMPT or combined.endswith(b"\n" + PROMPT):
+        combined = pending + chunk
+        complete = combined == PROMPT or combined.endswith(b"\n" + PROMPT)
+        if display_prompt:
+            output = chunk
+        elif complete:
+            # Readline must render the prompt itself to know the command's starting column.
+            output = combined[:-len(PROMPT)]
+        else:
+            output = combined[:-keep]
+        if output:
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+        if complete:
             return
-        # Include the preceding byte so a suffix of a command result is not a prompt.
-        tail = combined[-(len(PROMPT) + 1):]
+        # Keep the preceding byte to distinguish the prompt from a result suffix.
+        pending = combined[-keep:]
     raise ValueError("connection closed before the Zephyr prompt")
 
 
@@ -157,23 +167,40 @@ def connect(args):
         raise
 
 
+def interactive_commands():
+    while True:
+        try:
+            yield input(PROMPT.decode('ascii'))
+        except EOFError:
+            return
+
+
 def session(args, psk):
+    interactive = args.command is None and sys.stdin.isatty() and sys.stdout.isatty()
     with connect(args) as sock:
         with tls_context(psk).wrap_socket(sock) as tls:
             if tls.version() != "TLSv1.2" or tls.cipher()[0] != CIPHER:
                 raise ValueError("unexpected TLS version or cipher; no commands sent")
-            read_prompt(tls)
-            if args.command is None:
-                if sys.stdin.isatty():
-                    print("[TLS 1.2 PSK shell; Ctrl-D or Ctrl-C exits]", file=sys.stderr)
+            if interactive:
+                try:
+                    import readline
+                except ImportError:
+                    raise ValueError('interactive Zephyr Wi-Fi requires Python with readline') from None
+                readline.parse_and_bind(r'"\C-h": backward-delete-char')
+                readline.parse_and_bind(r'"\C-?": backward-delete-char')
+                print("[TLS 1.2 PSK shell; Ctrl-D or Ctrl-C exits]", file=sys.stderr)
+                commands = interactive_commands()
+            elif args.command is None:
                 commands = (line.rstrip("\r\n") for line in sys.stdin)
             else:
                 commands = args.command
+            read_prompt(tls, display_prompt=not interactive)
             for command in commands:
-                if any(c in command for c in ("\0", "\r", "\n")):
-                    raise ValueError("each command must be a single text line")
-                tls.sendall(command.encode("utf-8") + b"\n")
-                read_prompt(tls)
+                data = command.encode('utf-8')
+                if len(data) > 191 or any(c < 32 or c == 127 for c in data):
+                    raise ValueError("each command must be one text line, at most 191 UTF-8 bytes, without control bytes")
+                tls.sendall(data + b"\n")
+                read_prompt(tls, display_prompt=not interactive)
 
 
 def main(argv=None):

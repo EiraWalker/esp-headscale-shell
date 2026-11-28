@@ -1,3 +1,4 @@
+import os
 import pathlib
 import runpy
 import socket
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -90,6 +92,86 @@ class WiFiTest(unittest.TestCase):
         self.assertEqual(observed, ["zephyr-shell", ("TLSv1.2", CIPHER),
                                     b"board ping test-token\n", b"board status\n"])
         self.assertIn(b"pong test-token\r\nzephyr> ready", client.stdout)
+
+
+@unittest.skipUnless(os.name == 'posix' and getattr(ssl, 'HAS_PSK', False), 'needs POSIX PTY and TLS-PSK')
+class InteractiveWifiTest(unittest.TestCase):
+    def test_backspace_edits_locally_and_preserves_escape_output(self):
+        import pty
+        import select
+        import signal
+        import termios
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers(CIPHER)
+        ctx.set_psk_server_callback(lambda identity: KEY if identity == 'zephyr-shell' else b'')
+        received, errors = [], []
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            child, fd = pty.fork()
+            if child == 0:
+                try:
+                    listener.close()
+                    os.environ.update(TERM='xterm-256color', INPUTRC='/dev/null')
+                    attrs = termios.tcgetattr(0)
+                    attrs[6][termios.VERASE] = b'\x7f'
+                    termios.tcsetattr(0, termios.TCSANOW, attrs)
+                    module = runpy.run_path(str(CLIENT))
+                    opts = type('Options', (), dict(host='127.0.0.1', port=port, timeout=5, command=None))
+                    module['session'](opts, KEY)
+                except BaseException as exc:
+                    os.write(2, (str(exc) + '\n').encode())
+                    os._exit(1)
+                os._exit(0)
+
+            def server():
+                try:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(5)
+                        with ctx.wrap_socket(peer, server_side=True) as tls:
+                            tls.sendall(b'ze')
+                            tls.sendall(b'phyr> ')
+                            received.append(tls.makefile('rb').readline())
+                            tls.sendall(b'\x1b[32mready\x1b[0m\r\nzephyr> ')
+                            if tls.recv(1):
+                                errors.append('unexpected input after EOF')
+                except (OSError, ValueError) as exc:
+                    errors.append(str(exc))
+
+            def until(marker):
+                output = bytearray()
+                deadline = time.monotonic() + 6
+                while marker not in output:
+                    if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                        self.fail(f'missing {marker!r} from PTY: {bytes(output)!r}')
+                    chunk = os.read(fd, 4096)
+                    self.assertTrue(chunk, 'PTY closed early')
+                    output.extend(chunk)
+                return bytes(output)
+
+            worker = threading.Thread(target=server, daemon=True)
+            worker.start()
+            try:
+                until(b'zephyr> ')
+                # Terminals send either ASCII BS (0x08) or DEL (0x7f) for the Backspace key.
+                os.write(fd, b'board statuX\x08sQ\x7f\n')
+                until(b'\x1b[32mready\x1b[0m')
+                os.write(fd, b'\x04')
+                worker.join(6)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(received, [b'board status\n'])
+                # Server closure proves Ctrl-D was processed before reaping the child.
+                _, status = os.waitpid(child, 0)
+                child = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            finally:
+                if child is not None:
+                    os.kill(child, signal.SIGKILL)
+                    os.waitpid(child, 0)
+                os.close(fd)
 
 
 if __name__ == "__main__":
