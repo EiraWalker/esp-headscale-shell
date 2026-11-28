@@ -1,6 +1,6 @@
 # ESP32-S3 common-shell candidate
 
-This is the **unflashed** Zephyr `v4.5.0` candidate for `esp32s3_devkitc/esp32s3/procpu` with native USB Serial/JTAG. The existing `D:\Zephyr\shell-private\build` is not the candidate.
+This is the common-shell Zephyr `v4.5.0` build for `esp32s3_devkitc/esp32s3/procpu` with native USB Serial/JTAG. The validated candidate was subsequently flashed and exercised; see [the live acceptance matrix](../BOARD-SHELL.md#verification). The existing `D:\Zephyr\shell-private\build` is a previous build, not the flashed common-shell artifact.
 
 | Command | USB | Existing authenticated LAN | Result |
 |---|:---:|:---:|---|

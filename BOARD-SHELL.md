@@ -26,4 +26,12 @@ The USB shell works immediately after boot, without provisioning. While provisio
 
 ## Verification
 
-The running firmware baseline was read back successfully on ESP32-S3. Windows USB and Windows TLS exchanges passed; an incorrect TLS key was rejected, and `board provision` is blocked over TLS. Phone and tablet Termux each authenticated with a device-local encrypted key, without supplying the key on stdin, and received fresh `board ping` and `board status` responses through `zephyr-shell wifi`. Live USB and multi-app contention on Android are a separate pending acceptance step. The common-shell candidate is a separate, unflashed build.
+The previous firmware matched its rollback image before flashing. The common-shell image `artifacts/zephyr-esp32s3-common-shell-candidate.bin` (`67d08b80769d9f5ab55064d4bd43491f6a4cd660898dc244fcd4960efeda3b47`) was then written to the confirmed ESP32-S3 on COM3, with erase limited to `0x00000000`–`0x0008cfff`. Independent flash digest verification passed before the reboot. Secure Boot and Flash Encryption remained disabled, and the SPI boot crypt count remained zero.
+
+| Path | Live result on common-shell firmware |
+| --- | --- |
+| Windows USB | Fresh ping, board version, increasing uptime, quoted echo, Up-arrow history, Tab completion, and `board net` reporting unprovisioned state after reset. |
+| Windows PowerShell Wi-Fi | Version, uptime, quoted echo, and DHCP address from `board net`. The correct key worked before and after a rejected incorrect key. `history` and `board provision` were rejected over TLS. |
+| Phone Termux Wi-Fi | Installed `zephyr-shell wifi` opened with the saved Keystore key and no key on stdin. Version, uptime, quoted echo, and network status passed. Managed through the verified private-adbd endpoint. |
+| Tablet Termux Wi-Fi | Installed `zephyr-shell wifi` opened with the saved Keystore key and no key on stdin. The same four commands passed. |
+| Phone and tablet USB | Bridge 0.2.0 installed, no custom code; physical USB exchange and independent-app lease contention still pending. |
