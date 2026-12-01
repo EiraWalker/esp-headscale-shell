@@ -15,6 +15,7 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/version.h>
 
+#include "board_ble_shell.h"
 #include "board_lan_commands.h"
 
 #define PORT 2323
@@ -209,6 +210,9 @@ static int cmd_provision(const struct shell *sh, size_t argc, char **argv)
 SHELL_STATIC_SUBCMD_SET_CREATE(board_cmds,
 	BOARD_LAN_COMMANDS(BOARD_SUBCOMMAND)
 	SHELL_CMD_ARG(provision, NULL, "Start secure no-echo provisioning (USB only)", cmd_provision, 1, 0),
+#if defined(CONFIG_BT)
+	SHELL_CMD_ARG(ble, NULL, "Arm BLE shell pairing (USB only)", board_ble_arm, 1, 0),
+#endif
 	SHELL_SUBCMD_SET_END
 );
 #undef BOARD_SUBCOMMAND

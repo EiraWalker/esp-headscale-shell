@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from elftools.elf.elffile import ELFFile
 
@@ -51,6 +52,15 @@ DEVICE_SHELL DATE_SHELL NET_SHELL NET_L2_WIFI_SHELL TLS_CREDENTIALS_SHELL
 MBEDTLS_SHELL REBOOT BOOTLOADER_MCUBOOT ESP_FLASH_ENCRYPTION'''.split()
 ROOT_COMMANDS = {'board', 'clear', 'help', 'history', 'rem', 'resize', 'retval', 'shell'}
 BOARD_COMMANDS = {'status', 'ping', 'set', 'get', 'provision', 'version', 'uptime', 'echo', 'net'}
+BLE_REQUIRED = {
+    **dict.fromkeys('BT BT_PERIPHERAL BT_ESP32 BT_SMP BT_SMP_SC_ONLY BT_SMP_SC_PAIR_ONLY '
+                    'BT_SMP_ENFORCE_MITM BT_SMP_APP_PAIRING_ACCEPT BT_BONDABLE '
+                    'BT_BONDING_REQUIRED BT_GATT_ENFORCE_SUBSCRIPTION ESP32_SW_COEXIST_ENABLE '
+                    'WIFI_ESP32 PSA_CRYPTO POSIX_THREADS ENTROPY_ESP32_RNG'.split(), 'y'),
+    'BT_MAX_CONN': '1', 'BT_MAX_PAIRED': '1', 'BT_SMP_MIN_ENC_KEY_SIZE': '16',
+    'TF_PSA_CRYPTO_USER_CONFIG_FILE': '"board_crypto_threading.h"',
+}
+BLE_DISABLED = 'BT_SETTINGS BT_PRIVACY BT_APP_PASSKEY BT_USE_DEBUG_KEYS BT_STORE_DEBUG_KEYS BT_SHELL'.split()
 
 
 def require(condition, message):
@@ -58,13 +68,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify_config(out):
+def verify_config(out, ble=False):
     config = dict(line.removeprefix('CONFIG_').split('=', 1)
                   for line in (out / '.config').read_text(encoding='utf-8').splitlines()
                   if line.startswith('CONFIG_'))
+    required = REQUIRED | BLE_REQUIRED if ble else REQUIRED
+    disabled = DISABLED + BLE_DISABLED if ble else DISABLED
     return [f'{key}: expected {value}, got {config.get(key, "disabled")}'
-            for key, value in REQUIRED.items() if config.get(key) != value] + [
-        f'{key}: unexpectedly enabled' for key in DISABLED if config.get(key) == 'y']
+            for key, value in required.items() if config.get(key) != value] + [
+        f'{key}: unexpectedly enabled' for key in disabled if config.get(key) == 'y']
 
 
 def check_dts(out):
@@ -73,7 +85,7 @@ def check_dts(out):
             if f'zephyr,{key} = &usb_serial;' not in chosen]
 
 
-def linked_registrations(out):
+def linked_registrations(out, ble=False):
     with (out / 'zephyr.elf').open('rb') as stream:
         elf = ELFFile(stream)
         require(elf.elfclass == 32 and elf.little_endian and elf['e_machine'] == 'EM_XTENSA',
@@ -131,7 +143,52 @@ def linked_registrations(out):
                     'TLS shell does not use the native terminal transport')
             require(data(word(tls), 9) == data(word(usb), 9) == b'zephyr> \0' and
                     word(tls + 16) == word(usb + 16), 'TLS prompt or EOL mode differs from USB')
+        if ble:
+            native, usb = (instances[name] for name in ('shell_ble', 'shell_uart'))
+            require(word(native + 4) == address('ble_terminal_iface') and
+                    word(address('ble_terminal_iface')) == address('ble_terminal_api'),
+                    'BLE shell does not use the BLE native transport')
+            require(data(word(native), 9) == data(word(usb), 9) == b'zephyr> \0' and
+                    word(native + 16) == word(usb + 16), 'BLE prompt or EOL mode differs from USB')
+            verify_ble_service(data, word, address, symbols)
         return roots, subcommands, set(instances)
+
+
+def verify_ble_service(data, word, address, symbols):
+    service = address('board_ble_service')
+    base = address('attr_board_ble_service')
+    require(address('_bt_gatt_service_static_list_start') <= service <
+            address('_bt_gatt_service_static_list_end') and word(service) == base and
+            word(service + 4) == 8, 'Incorrect BLE GATT service registration')
+    stride = 20  # bt_gatt_attr: four pointers, uint16_t handle, uint16_t permissions
+    require(symbols['attr_board_ble_service']['st_size'] == 8 * stride,
+            'Unexpected BLE GATT table layout')
+
+    def custom_uuid(ptr, number):
+        expected = uuid.UUID(f'f47a000{number}-9a68-43a9-b55c-1498452a18e9').bytes[::-1]
+        require(data(ptr, 17) == b'\x02' + expected, f'BLE UUID {number} differs from contract')
+
+    custom_uuid(word(base + 12), 1)
+    for number, index, props, perm, writer in (
+        (2, 1, 0x08, 0x100, 'write_rx'),
+        (3, 3, 0x20, 0x080, None),
+        (4, 6, 0x08, 0x100, 'write_start'),
+    ):
+        decl, value = base + index * stride, base + (index + 1) * stride
+        chrc = word(decl + 12)
+        custom_uuid(word(chrc), number)
+        custom_uuid(word(value), number)
+        require(data(chrc + 6, 1) == bytes([props]), f'BLE characteristic {number}: properties')
+        require(data(value + 18, 2) == struct.pack('<H', perm) and word(value + 4) == 0 and
+                word(value + 8) == (address(writer) if writer else 0),
+                f'BLE characteristic {number}: handlers or permissions')
+    ccc = base + 5 * stride
+    require(data(word(ccc) + 2, 2) == b'\x02\x29' and data(ccc + 18, 2) == b'\x80\x01' and
+            word(ccc + 4) == address('read_ccc') and word(ccc + 8) == address('write_ccc'),
+            'BLE CCC does not use the LESC-gated application handler')
+    for name in ('esp_bt_controller_init', 'coex_init', 'esp_wifi_init',
+                 'threading_mutex_lock_pthread', 'buffer_alloc_calloc_mutexed'):
+        require(name in symbols, f'BLE/Wi-Fi coexistence or crypto locking missing: {name}')
 
 
 def verify_image(out, image):
@@ -165,21 +222,24 @@ def main():
     parser.add_argument('zephyr_output', type=Path, help='Build’s zephyr/ output directory')
     parser.add_argument('--check-credentials', action='store_true', help='Scan with local DPAPI credentials')
     parser.add_argument('--terminal-v1', action='store_true', help='Require the native TLS shell instance')
+    parser.add_argument('--ble', action='store_true', help='Require the BLE and native TLS shell instances')
     args = parser.parse_args()
     out = args.zephyr_output.resolve()
-    errors = verify_config(out) + check_dts(out)
+    errors = verify_config(out, args.ble) + check_dts(out)
     try:
-        roots, subcommands, instances = linked_registrations(out)
+        roots, subcommands, instances = linked_registrations(out, args.ble)
     except (KeyError, ValueError) as exc:
         raise SystemExit(f'Invalid ELF registration: {exc}') from None
     expected_instances = {'shell_uart', 'shell_dummy'}
-    if args.terminal_v1:
+    if args.terminal_v1 or args.ble:
         expected_instances.add('shell_tls')
+    if args.ble:
+        expected_instances.add('shell_ble')
     if instances != expected_instances:
         errors.append(f'Unexpected linked shell instances: {sorted(instances)}')
     if roots != ROOT_COMMANDS:
         errors.append(f'Unexpected root command set: {sorted(roots)}')
-    if subcommands != BOARD_COMMANDS:
+    if subcommands != (BOARD_COMMANDS | {'ble'} if args.ble else BOARD_COMMANDS):
         errors.append(f'Unexpected board command set: {sorted(subcommands)}')
     if errors:
         raise SystemExit('\n'.join(errors))
@@ -198,6 +258,8 @@ def main():
             raise SystemExit('Credential byte scan failed.')
         print('Credential byte scan: PASS (SSID, password, PSK, encoded provisioning frame absent)')
     print('Config, USB device tree, ELF shell instances and command sets, and matched BIN: PASS')
+    if args.ble:
+        print('BLE LESC GATT registration, volatile bonding, Wi-Fi coexistence and crypto locks: PASS')
     print(f'{path}: {len(image)} bytes; SHA-256 {hashlib.sha256(image).hexdigest()}')
 
 

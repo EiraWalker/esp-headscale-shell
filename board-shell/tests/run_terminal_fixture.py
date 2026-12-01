@@ -12,9 +12,10 @@ def main():
     parser.add_argument('build', type=Path)
     parser.add_argument('--qemu', type=Path, required=True)
     parser.add_argument('--objcopy', type=Path, required=True)
+    parser.add_argument('--ble', action='store_true', help='expect the BLE terminal fixture')
     args = parser.parse_args()
     image = args.build.resolve() / 'zephyr'
-    serial = args.build / 'terminal-fixture.log'
+    serial = args.build / ('ble-terminal-fixture.log' if args.ble else 'terminal-fixture.log')
     serial.unlink(missing_ok=True)
 
     # Match the pinned qemu_x86_64 runner's split of the kernel ELF.
@@ -32,15 +33,20 @@ def main():
            '-serial', 'file:' + serial.resolve().as_posix().replace(',', ',,'), '-serial', 'null',
            '-monitor', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none',
            '-device', 'loader,file=' + loader, '-kernel', image / 'zephyr-qemu-locore.elf']
-    success = b'TERMINAL FIXTURE PASS'
+    success = b'BLE TERMINAL FIXTURE PASS' if args.ble else b'TERMINAL FIXTURE PASS'
+
+    def passed(output):
+        # The TLS guest writes the marker immediately after the UART prompt.
+        return success in output.splitlines() if args.ble else success in output
+
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                           stderr=subprocess.PIPE) as proc:
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + (15 if args.ble else 10)
             while proc.poll() is None and time.monotonic() < deadline:
                 if serial.exists():
                     output = serial.read_bytes()
-                    if success in output or b'ZEPHYR FATAL ERROR' in output:
+                    if passed(output) or b'ZEPHYR FATAL ERROR' in output:
                         break
                 time.sleep(0.05)
         finally:
@@ -51,7 +57,7 @@ def main():
                 _, errors = proc.communicate()
     output = serial.read_bytes() if serial.exists() else b''
     print(output.decode(errors='replace'), end='')
-    if proc.returncode or success not in output or b'ZEPHYR FATAL ERROR' in output:
+    if proc.returncode or not passed(output) or b'ZEPHYR FATAL ERROR' in output:
         raise SystemExit(f'QEMU fixture failed (exit {proc.returncode})\n'
                          f'{errors.decode(errors="replace")}')
 

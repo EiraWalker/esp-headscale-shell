@@ -4,10 +4,12 @@ This private Git repository tracks the firmware, Windows PowerShell client, Term
 
 ## Use the shell
 
-| Client | Native USB | Wi-Fi |
-| --- | --- | --- |
-| Windows PowerShell | `& .\zephyr-shell.ps1 usb -Port COM3 -Baud 115200` | `& .\zephyr-shell.ps1 lan -LanInterface Wi-Fi` |
-| Phone / tablet Termux | `zephyr-shell` | `zephyr-shell wifi` |
+| Client | Native USB / OTG | Bluetooth LE | Wi-Fi |
+| --- | --- | --- | --- |
+| Windows PowerShell | `& .\zephyr-shell.ps1 usb -Port COM3 -Baud 115200` | — | `& .\zephyr-shell.ps1 lan -LanInterface Wi-Fi` |
+| Phone / tablet Termux | `zephyr-shell usb` (or just `zephyr-shell`) | `zephyr-shell ble --device <ADDRESS>` (candidate) | `zephyr-shell wifi` |
+
+See [Bluetooth LE setup and acceptance](BOARD-SHELL.md#bluetooth-le-candidate). BLE requires both the matching firmware and the updated Android broker and Termux client. It is not a change to the deployed Wi-Fi credentials or to the existing USB path.
 
 - Android USB needs a data/OTG connection, system USB permission, an enabled port, and Termux approval in the bridge. It does not require a custom verification or pairing code. `zephyr-shell doctor` checks setup without opening the port; `Ctrl+]` exits an interactive USB session.
 - The deployed TLS terminal firmware gives interactive Wi-Fi sessions the board's own cursor editing, Backspace, history, and Tab completion. It passes the Shell's output through unchanged. Use explicit legacy mode with old firmware or use `--command` for scripts. See [Windows and LAN operations](BOARD-SHELL.md) for target selection and protocol modes.

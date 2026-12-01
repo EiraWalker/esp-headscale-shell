@@ -30,6 +30,36 @@ Windows stores the Wi-Fi SSID/password and LAN shell PSK in `D:\Zephyr\shell-pri
 
 The USB shell works immediately after boot, without provisioning. While provisioning, keep the USB cable under your physical control. Close other serial clients first. `Initialize-ZephyrLan.ps1 -PromptForWifiPassword` supports fresh provisioning using a local hidden prompt if no existing DPAPI record is present; don't type credentials in command arguments.
 
+## Bluetooth LE candidate
+
+On ESP32-S3, Bluetooth is LE GATT, not Classic SPP. It carries the same native Zephyr Shell bytes as USB and interactive TLS. It does not use the router, the TLS PSK, or a local network listener. The broker's Bluetooth device selection is separate from Android USB permission and from approving Termux under its Android app UID.
+
+The firmware candidate and the companion must match. Use the Android 0.3.0 source pinned as `android_usb_serial_bridge.ble_commit` in `upstream-lock.json`. Older USB-only pins remain available for rollback. Do not use an old broker APK with a new BLE command and expect it to open. The already installed `zephyr-lan` and its encrypted profile are unchanged.
+
+### Connect from Termux
+
+1. Use native USB to open the board shell and run `board ble`. The board advertises for 60 seconds and prints the exact Bluetooth address to select. Leave the USB terminal open for the passkey.
+2. In Android **USB Serial Bridge**, open **Zephyr BLE shell**, allow Nearby devices access, scan and select that address; approve Termux on the bridge home screen. Keep the bridge foreground service enabled. Selecting or copying a device does not pair or open it.
+3. In Termux run `zephyr-shell ble --device <ADDRESS>` using the copied address. When Android presents a passkey entry, enter the code that appears on the board's USB shell, not a code in Termux. `Ctrl+]` closes the local terminal. If the pairing window expired, re-arm from USB. The board stores no bond in flash and the current candidate uses a new USB arm after a disconnect; remove any stale bond in Android Settings before pairing again.
+4. For OTG use `zephyr-shell usb`; for the existing saved TLS profile use `zephyr-shell wifi`. There is no automatic fallback between transports.
+
+### Compatibility checks
+
+- The unchanged Wi-Fi and Keystore clients passed 24 host tests under Linux/WSL, including real loopback TLS-PSK and a controlling PTY. On Windows, all seven board-client tests and the PowerShell USB ConPTY rendering fixture passed. These tests do not exercise the ESP32-S3 radio or physical OTG.
+- The candidate Termux wrapper, CLI and DEX were copied into isolated Termux-UID fixtures on both the phone and tablet. Both installed v0.2.0 brokers returned an actual USB `LIST` response for the old client, new DEX only, new DEX plus CLI, and all three new files. The old brokers rejected `BLE_OPEN` without stream data and the new client printed an upgrade diagnostic. No live APK, launcher, key or approval was replaced. This is an upgrade-compatibility check, not a USB or BLE board exchange.
+
+### Board verification and remaining physical checks
+
+- The candidate image was read back after flashing the identified ESP32-S3. Native Windows USB Shell command exchange, LF Enter, Backspace, Tab completion, and history passed. An authenticated Windows TLS command and an isolated Android Termux TLS probe also reached the new firmware. The Android probe used a transient key without altering its enrolled Wi-Fi profile.
+- A real BLE scan matched the address printed by the board over USB and the expected service UUID. A fresh advertisement arrived after a successful TLS round trip. This does not verify simultaneous BLE session traffic or Android passkey pairing.
+- On the phone, Bridge 0.3.0 and its companion Termux files were verified after the in-place upgrade. `zephyr-shell ble --help` worked and the installed client got a real Binder `LIST` reply, with no USB candidate attached at the time.
+
+Remaining physical tests:
+
+- USB OTG: the Android device must enumerate the native ESP32-S3 USB connection; grant USB access and enable that port in the broker. Then run `zephyr-shell usb`, correct a typo with Backspace, check Tab and Up, and require an exact `PONG` for a fresh `board ping TOKEN`. Confirm local `Ctrl+]`, lease release and a fresh reopen.
+- Wi-Fi: use the existing saved credentials with `zephyr-shell wifi` and require an authenticated, fresh board reply and native editor behavior after deploying the candidate. Reprovision after a power cycle if necessary.
+- BLE: use only the owner-authorized, explicitly selected board. Verify that an unarmed device or failed pairing cannot get a prompt or send a command; complete the normal Android pairing dialog, then check native editing, exact reply, Ctrl+] and idle/disconnect recovery. Repeat with provisioned Wi-Fi active to check actual radio coexistence. Exercise both links separately; do not treat a successful pair or a compiled coexistence option as a board exchange.
+
 ## Verification
 
 ### Interactive transport acceptance

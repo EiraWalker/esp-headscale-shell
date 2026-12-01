@@ -35,11 +35,17 @@
 /board-shell/src/*
 !/board-shell/src/main.c
 !/board-shell/src/board_lan_commands.h
+!/board-shell/src/board_ble_shell.c
+!/board-shell/src/board_ble_shell.h
+!/board-shell/src/board_crypto_threading.h
 !/board-shell/tests/
 /board-shell/tests/*
 !/board-shell/tests/CMakeLists.txt
 !/board-shell/tests/esp_wifi.h
 !/board-shell/tests/lan_commands_test.c
+!/board-shell/tests/ble_terminal_fixture.c
+!/board-shell/tests/ble_terminal_fixture.conf
+!/board-shell/tests/ble_terminal_fixture.ld
 !/board-shell/tests/run_terminal_fixture.py
 !/board-shell/tests/shell_completion_layout_test.c
 !/board-shell/tests/terminal_fixture.c

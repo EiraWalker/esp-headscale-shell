@@ -12,6 +12,7 @@ Zephyr `v4.5.0`, target `esp32s3_devkitc/esp32s3/procpu`, with native USB Serial
 | `board status`, `board ping TOKEN`, `board get`, `board set "text"` | ✓ | ✓ | Existing commands and response formats; `set`/`get` still share one volatile value. |
 | `history`, `clear`, `retval`, arrows, Tab completion, Ctrl+A/E/U | ✓ | — | Zephyr's interactive editor and built-ins. The history buffer is 512 bytes per backend and volatile; do not type secrets into ordinary shell commands. |
 | `board provision` | USB only | — | Native TLS returns a denial from the same USB-only handler; legacy mode does not dispatch it. |
+| `board ble` | USB only | — | Arms the short BLE pairing window; native remote sessions return a denial. The BLE session uses its own native Shell instance, prompt and history. |
 
 ## Authenticated LAN protocol
 
@@ -35,10 +36,12 @@ $env:ZEPHYR_TOOLCHAIN_VARIANT = 'zephyr'
 $env:ZEPHYR_SDK_INSTALL_DIR = "$PWD\zephyr-sdk-1.0.1"
 $out = 'shell-candidate-local' # Pick an unused directory name.
 west build -b esp32s3_devkitc/esp32s3/procpu -d "$out/build" board-shell -- -DDTC_OVERLAY_FILE="$PWD/esp32s3-usb-smoke.overlay" -DPython3_EXECUTABLE="$PWD/.venv/Scripts/python.exe" -DUSER_CACHE_DIR="$PWD/$out/cache-esp" -DUSE_CCACHE=0
-python -B board-shell/tests/verify_candidate.py "$out/build/zephyr" --terminal-v1 --check-credentials
+python -B board-shell/tests/verify_candidate.py "$out/build/zephyr" --ble --check-credentials
 ```
 
 The verifier checks Kconfig, both USB devicetree selections, and exact shell instance and command sets in the ELF. It regenerates the BIN from that ELF with esptool and compares every byte. The optional scan uses the existing Windows DPAPI record in-process without reporting secrets. `tests/lan_commands_test.c` is a standalone C11 test of legacy parsing and dispatch policy.
+
+`--ble` also checks the linked service UUIDs, GATT permissions, shared PSA/Mbed TLS mutexes and BLE/Wi-Fi coexistence configuration. Build a separate QEMU directory with `-DBOARD_SHELL_BLE_FIXTURE=ON` and pass `--ble` to `run_terminal_fixture.py` for the native BLE editor/transport regression. The radio-facing parts are test adapters, not an over-the-air configuration. For user setup and physical checks, see [Bluetooth LE candidate](../BOARD-SHELL.md#bluetooth-le-candidate).
 
 Build the emulator app using Zephyr SDK 1.0.1 with its GNU `x86_64-zephyr-elf` toolchain: `west build -b qemu_x86_64 -d <new-output>/qemu-gnu board-shell/tests -- -DUSER_CACHE_DIR=<new-cache> -DUSE_CCACHE=0`. Run `python -B board-shell/tests/run_terminal_fixture.py <new-output>/qemu-gnu --qemu <qemu-system-x86_64> --objcopy <x86_64-zephyr-elf-objcopy>` and check for `TERMINAL FIXTURE PASS`. The runner splits the QEMU kernel ELF as the pinned runner does, disables networking and directs the second (SLIP) serial port to `null`. The actual editor and production session code run with scripted socket I/O, including 40 seconds of injected idle time, ordinary completion, and EOF/error recovery. This does not test a real TLS handshake, Wi-Fi, or physical USB. For a standalone check of the exact completion layout calculation, compile `tests/shell_completion_layout_test.c` as C11 with `board-shell/` on the include path, then run it.
 

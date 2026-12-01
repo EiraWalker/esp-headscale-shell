@@ -21,6 +21,8 @@
     "version": "0.2.0",
     "commit": "64de2c43f2ca8952533e8e73aa5dc30756564b02",
     "termux_miniterm_commit": "6cec3752b60cb93c51d6d85a04fbe7ae434b311f",
+    "ble_version": "0.3.0",
+    "ble_commit": "3393ffbe2828736483548f21394b2ce9c77b26b5",
     "android_sdk_platform": 36,
     "android_build_tools": "36.0.0"
   }
