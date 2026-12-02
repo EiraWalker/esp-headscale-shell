@@ -1,0 +1,79 @@
+# Native ESP-IDF ESP32-S3 Tailnet console
+
+This is the `esp-idf` migration branch. It does not run a Python reverse gateway or an ESPHome runtime. The firmware builds against the actual vendored **MicroLink** protocol client shipped by `Csontikka/esphome-tailscale` `v0.5.36` (Git `b2521f0eb2082c89e139c2b017247a9820165974`). Its ESPHome C++ wrapper is for ESPHome code generation and Home Assistant, which are not required by the native IDF application. The original Zephyr worktree remains on `main`; old root-level firmware/client commands describe that baseline rather than the ESP-IDF build.
+
+## Build inputs
+
+With ESP-IDF `v5.5.4` and its ESP32-S3 toolchain active:
+
+```sh
+cd esp-idf
+bash fetch-client.sh
+idf.py -B build -D IDF_TARGET=esp32s3 -D SDKCONFIG="$PWD/build/sdkconfig" build
+```
+
+`vendor/`, built images and SDK state are ignored. The client installer refuses an existing wrong or modified checkout. This is a build only; do not flash until the emulation and flash-layout gates are reviewed. The ESP32-S3 module's actual flash and PSRAM configuration must be identified before hardware installation; the current defaults assume 16 MB flash and try Octal PSRAM without making successful PSRAM initialization a prerequisite for boot.
+
+The ESP-IDF build uses `PrepareMicroLink.cmake` to adapt the pinned upstream source only in its build directory. WireGuard registers with lwIP via `netif_add()` so `SO_BINDTODEVICE` has an unambiguous interface index. The firmware also installs only each peer's own IPv4 `/32`, never subnet-router or exit-node routes; the local listener does not treat routed addresses as authenticated peer identities. Ordinary node-to-node connections can still use direct WireGuard or DERP. The upstream checkout stays untouched. To check both changes at the host boundaries, run `tests/test_wg_netif_registration.py` and `tests/test_wg_peer_policy.py` with `build/vendor-compat/microlink/src/ml_wg_mgr.c` as the argument.
+
+## Intended behavior and acceptance
+
+| Surface | Contract |
+| --- | --- |
+| Native USB Serial/JTAG | `zephyr> ` prompt retained for installed clients; board-native editing and the existing board commands. No network enrollment is needed for USB. |
+| Wi-Fi / existing shell | `xiangyu804` 2.4 GHz, DHCP, RAM-only provisioning; independent 32-byte LAN PSK. Keep the legacy and native negotiated TLS shell on TCP 2323, bound to STA IPv4. |
+| Direct Tailnet node | MicroLink connects from the board to the configured HTTPS Headscale controller; the board owns its VPN IPv4 and stores node identity in NVS. No proxy, subnet advertisement, Funnel, ESPHome telemetry, or config-web-server. |
+| Overlay services | Telnet TCP 23 and read-only HTTP TCP 80 (`/`, `/healthz`), only on the authenticated overlay. Do not assume this third-party WireGuard client implements the full Tailscale per-port filter: require the provisioned allowed peer and the overlay ingress boundary locally. |
+| Android BLE terminal | Preserve USB arming, volatile Secure Connections passkey pairing, the existing GATT wire contract and transport-local editor. |
+| Remote RT-Thread MSH | ESP32-S3 BLE central → 大熊智能 DX32-PM1AT → Blue Pill USART1 → original MSH. The TCP connection is bound to one BLE session; disconnect and USB rearm cannot move an old socket to a new link. Host- and emulator-tested; physical module not yet verified. |
+
+`provision-board.py` is a local USB client only. It does not bind a TCP listener. Its `wifi` subcommand can reuse an explicitly selected pre-existing DPAPI profile; its `tailnet` subcommand takes the controller's HTTPS URL and one allowed Tailnet peer IP, prompts locally for the enrollment key and sends a no-echo USB frame. These are instructions for the **later** hardware phase, not evidence of hardware enrollment:
+
+```text
+python esp-idf/provision-board.py --port COM_PORT wifi --existing-profile PATH_TO_DPAPI_FILE
+python esp-idf/provision-board.py --port COM_PORT tailnet --login-server https://headscale.example.net --allow-peer ALLOWED_TAILNET_IPV4
+```
+
+A successful download or ESP-IDF build is not a network acceptance. The lab must prove enrollment from the actual embedded client and execution of real Telnet/HTTP through separate allowed/denied peers, while LAN cannot use the cleartext ports. Emulator / host fixtures do not prove the physical radio or flash layout. Do not put Wi-Fi secrets, enrollment keys, Tailnet identity, or actual site profiles in this repo.
+
+The LAN client still upgrades with `:terminal-v1`; `Ctrl+]` remains local to the client. The native editor's `resize` command sends a VT100 cursor-position query without blocking the transport; it keeps the 80-column default if no valid response arrives within one second. `resize default` resets the width, and line-only legacy clients are unchanged. No separate `:winsize` command is required or supported.
+
+## Blue Pill DX32-PM1AT bridge
+
+The manufacturer's **DX32-PM1AT Bluetooth Module Technical Manual V1.1**, dated 2026-06-06, is available on the [support page](https://www.bluetoothdx.com/support.html). Sections 23–25 specify **service `FFE0`, write `FFE1` (ESP32-S3 to UART), notify `FFE2` (UART to ESP32-S3)**. These directions are module-specific; do not use a profile for a similarly named module. `AT+PAIR` in §28 selects automatic matching modes and does not establish LE authentication. No AT settings were changed on real hardware.
+
+Use the DX32's verified BLE peripheral address and GAP address type; a broadcast name is not trusted identity. Connect 3.3 V logic using Blue Pill `PA9 / USART1_TX` to module `RX`, module `TX` to `PA10 / USART1_RX`, and common ground. Verify the module is in peripheral transparent mode with UART 115200 8N1 before attaching it; confirm that module diagnostic output is disabled in the actual configuration. Do not use the SC8 sensor's USART2 or parallel-drive the same UART. The intended workflow requires a deliberate one-session USB arm, then one allowed Tailnet peer consumes the raw MSH stream on TCP `2324` (not LAN, not the board's native Telnet port). Only the embedded Blue Pill interprets backspace, line endings, Ctrl+C and command history. The optional `--allow-unsecured-ble` is not equivalent to trusted BLE; it permits an unauthenticated last hop and should only be used for a controlled local bring-up if the module cannot authenticate. It does not change Android BLE Shell security.
+
+```text
+python esp-idf/provision-board.py --port COM_PORT msh --address DX32_BLE_MAC --address-type public
+```
+
+This command's arm acknowledgment is not a BLE connection or a working MSH prompt. After connection to TCP 2324, use a raw TCP client, not Telnet; send Enter if an already-running MSH has not emitted a prompt. The host scan did not find the expected default DX32-PM1AT advertisement, so its configured (possibly renamed) address/type and real radio link remain unverified.
+
+### Simulator / host checks
+
+Run `bash tests/run_host_acceptance.sh` from `esp-idf/` with a host C compiler and Python 3. For the actual image's USB boot, virtual WPA/DHCP and LAN TLS-PSK wire checks, use Espressif `esp-emu` v1.3.0 and Python 3.13+ with TLS-PSK support:
+
+```sh
+(cd build && python -m esptool --chip esp32s3 merge_bin -o virtual-flash.bin --fill-flash-size 16MB @flash_args)
+python tests/run_esp_emu_lan.py --emu "$(command -v esp-emu)" --image build/virtual-flash.bin \
+  --elf build/esp32s3_tail_console.elf --out acceptance/esp-emu-lan
+```
+
+Pass the matching application ELF: it lets the emulator intercept the BLE controller calls without modifying the ESP-IDF build. The script uses a restricted virtual network, a loopback-only host forward and public disposable credentials. This is not a Headscale or physical Wi-Fi test.
+
+`tests/run_esp_emu_headscale.py` uses a disposable Headscale TLS server, local DNS/NTP, and a separate firmware build with **only the lab root certificate added** via `CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH`. The leaf certificate must match `zephyr-headscale.test`. Capture the outer `readlink /proc/self/ns/net` before `unshare` and pass it as `--parent-netns`. Use fresh private `--state` and ignored `--out` directories. Do not flash the lab image or install the lab CA on the host.
+
+- The enrollment-only run compares the firmware's `BOARD TAILNET address` notice with the controller's node record. That notice is not TCP listener readiness.
+- For full Telnet/HTTP application checks, use `--tap --tailscale /path/to/tailscale` (with `tailscaled` adjacent). In the private user/network/mount namespace, bring up `lo` and standalone `tap0` at `10.77.29.1/24`, with no default route or bridge to external interfaces. Add `8.8.8.8/32` **only to that namespace's loopback**, where the fixture handles DHCP-advertised DNS locally, and privately map `zephyr-headscale.test` to `10.77.29.1` via a bind-mounted hosts file. The test awaits the firmware's separate `Tailnet Telnet/HTTP listeners ready` log, verifies Telnet and both HTTP paths through an allowed client, verifies that a second Tailnet client receives no application bytes, and checks TCP refusal on the virtual STA except for the existing TCP/2323 listener. This does not test the TCP/2324 bridge, reconnection after a network outage, or the physical radios.
+
+Capture the release Blue Pill's original USART1 exchange in Renode, then replay those captures through the production ESP-IDF bridge with scripted GATT:
+
+```sh
+python tests/run_msh_source.py --blue-pill /path/to/rtthread-f103-blue-pill --out acceptance/dx32-msh-uart
+python tests/dx32_contract.py --msh-captures acceptance/dx32-msh-uart
+```
+
+The replay covers the original prompt, Backspace, command submission, ANSI dashboard and Ctrl+C, plus idle behavior and the next command. The TCP host fixture separately tests rejection of an unauthorized peer and ensures a stale TCP connection cannot write into or stop a freshly rearmed BLE link. Neither test emulates the DX32 radio or proves the physical board's BLE security or Wi-Fi coexistence.
+
+For combined network and BLE emulation, add `--msh-captures acceptance/dx32-msh-uart` to the Headscale TAP peer run and use a Linux Python environment with `bumble==0.0.236`. The original capture receipt and byte sequences are verified before replay. It tests one raw TCP session through WireGuard and the real ESP32-S3 NimBLE host, using a virtual DX32 peripheral: the fixture emits FFE2 notifications only after it receives the matching TCP input as FFE1 writes (except the boot prompt). It checks the closed port before USB arm, rejection of a second Tailnet node, no listener on the STA IP while armed, and TCP closure after BLE disconnect. The virtual module test explicitly opts in to unsecured BLE and does not change the firmware default. The Blue Pill data are recorded UART captures, not a live Renode session during this test; no physical DX32-PM1AT behavior or link security is implied.

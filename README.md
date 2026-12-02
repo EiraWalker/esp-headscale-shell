@@ -1,5 +1,7 @@
 # Zephyr ESP32-S3 Shell workspace
 
+**`esp-idf` branch:** the native ESP-IDF migration lives in [esp-idf/](esp-idf/README.md). The Zephyr information below is the preserved baseline; the Python Tailnet gateway is not part of this branch.
+
 This private Git repository tracks the firmware, Windows PowerShell client, Termux LAN client, Android USB-bridge deployment tools, and versioned acceptance artifacts. The reusable middleware remains in the separate public MIT `EiraWalker/android-usb-serial-bridge` repository; its verified version and the Zephyr build dependencies are pinned in `upstream-lock.json`.
 
 ## Use the shell

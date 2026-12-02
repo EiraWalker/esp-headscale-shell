@@ -1,0 +1,8 @@
+menu "ESP32-S3 tail console"
+config BOARD_WIFI_SSID
+    string "Expected 2.4 GHz SSID for USB provisioning"
+    default "xiangyu804"
+    help
+        The on-wire compatibility frame must contain this exact SSID. The Wi-Fi
+        password, shell PSK and Tailnet enrollment data are never build settings.
+endmenu
