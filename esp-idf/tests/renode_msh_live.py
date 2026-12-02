@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Advance the real Blue Pill USART1 over an owned Renode stdin pipe, without a listener."""
+"""Advance the real Blue Pill USART1 through private Renode mailbox files."""
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -11,24 +11,30 @@ from run_msh_source import load_fixture
 
 # Renode's embedded IronPython receives only bounded hex and virtual milliseconds.
 # This is not a monitor exposed on a socket and cannot execute caller text.
-PIPE = r'''
+MAILBOX = r'''
 import re
 import System
-
-reader = System.IO.StreamReader(System.Console.OpenStandardInput())
+import time
 
 def announce(line):
     System.Console.WriteLine(line)
     System.Console.Out.Flush()
 
-announce("MSH_PIPE_READY")
+announce("MSH_MAILBOX_READY")
 for seq in range(32):
-    raw = reader.ReadLine()
-    if raw is None or raw == 'quit':
+    frame = OUT + '/%02d.request' % seq
+    for _ in range(1500):
+        if System.IO.File.Exists(frame):
+            break
+        time.sleep(0.02)
+    else:
+        raise ValueError('MSH mailbox timed out')
+    raw = System.IO.File.ReadAllText(frame)
+    if raw == 'quit':
         break
-    m = re.match(r'^(\d{1,4}) (-|[0-9a-f]{2,128})$', raw)
+    m = re.match(r'^(\d{1,4}) (-|[0-9a-f]{2,128})\Z', raw)
     if m is None or int(m.group(1)) > 6000 or (m.group(2) != '-' and len(m.group(2)) % 2):
-        raise ValueError('bad MSH pipe frame')
+        raise ValueError('bad MSH mailbox frame')
     name = OUT + '/%02d.uart' % seq
     path = '@' + name.replace(' ', '\\ ')
     monitor.Parse('sysbus.usart1 CreateFileBackend ' + path + ' true')
@@ -39,8 +45,8 @@ for seq in range(32):
             monitor.Parse('emulation RunFor "0.002"')
     monitor.Parse('emulation RunFor "%.3f"' % (int(m.group(1)) / 1000.0))
     monitor.Parse('sysbus.usart1 CloseFileBackend ' + path)
-    announce('MSH_PIPE_DONE %d' % seq)
-announce('MSH_PIPE_STOP')
+    announce('MSH_MAILBOX_DONE %d' % seq)
+announce('MSH_MAILBOX_STOP')
 '''
 
 
@@ -57,18 +63,19 @@ def renode_path(path, windows):
     return text
 
 
-class UartPipe:
-    def __init__(self, child, out, inputs):
+class UartMailbox:
+    def __init__(self, child, out):
         self.child = child
         self.out = out
         self.log = out / 'monitor.log'
-        self.inputs = inputs
         self.count = 0
 
     def wait(self, marker):
         deadline = time.monotonic() + 14
         while time.monotonic() < deadline:
             text = self.log.read_bytes()
+            if b'Monitor available in telnet mode' in text:
+                raise RuntimeError(f'Renode opened an unexpected TCP monitor: {self.log}')
             if marker in text.splitlines():
                 return
             if self.child.poll() is not None:
@@ -76,16 +83,19 @@ class UartPipe:
             time.sleep(0.02)
         raise TimeoutError(f'Renode did not report {marker!r}, see {self.log}')
 
-    def write(self, data):
-        assert self.child.stdin is not None
-        self.child.stdin.write(data)
-        self.child.stdin.flush()
+    def write(self, request):
+        path = self.out / f'{self.count:02d}.request'
+        pending = path.with_suffix('.pending')
+        assert not path.exists()
+        with pending.open('xb') as stream:
+            stream.write(request)
+        pending.replace(path)
 
     def cycle(self, data, milliseconds):
-        assert self.count < 32 and len(data) <= 64 and 0 <= milliseconds <= 6000
-        frame = f'{milliseconds} {data.hex() or "-"}\n'.encode('ascii')
+        assert self.count < 31 and len(data) <= 64 and 0 <= milliseconds <= 6000
+        frame = f'{milliseconds} {data.hex() or "-"}'.encode('ascii')
         self.write(frame)
-        self.wait(f'MSH_PIPE_DONE {self.count}'.encode('ascii'))
+        self.wait(f'MSH_MAILBOX_DONE {self.count}'.encode('ascii'))
         name = f'{self.count:02d}'
         (self.out / (name + '.input.bin')).write_bytes(data)
         output = (self.out / (name + '.uart')).read_bytes()
@@ -113,13 +123,11 @@ def live_uart(blue_pill, executable, out, expected_elf):
     if version != base.VERSION:
         raise ValueError(f'expected {base.VERSION}, got {version}')
     sources = (exe, elf, Path(__file__), air_path, air_path.with_name('acceptance.py'),
-               air.SC8_RUNNER, air.sc8.REPL, *air.sc8.MODELS, *air.base.MODELS)
-    sources = tuple(p if isinstance(p, Path) else air.sc8.OLD / p for p in sources)
-    sources = (*sources, air.sc8.OLD / 'run_tests.py')
+               air.SC8_RUNNER, air.sc8.REPL, *air.sc8.MODELS, air.sc8.OLD / 'run_tests.py')
     inputs = {p: base.digest(p) for p in sources}
     out.mkdir()
-    pipe = out / 'uart-pipe.py'
-    pipe.write_text('OUT = ' + repr(native(out)) + '\n' + PIPE, encoding='ascii')
+    mailbox = out / 'uart-mailbox.py'
+    mailbox.write_text('OUT = ' + repr(native(out)) + '\n' + MAILBOX, encoding='ascii')
     original = base.monitor_path
     try:
         base.monitor_path = mon
@@ -127,18 +135,19 @@ def live_uart(blue_pill, executable, out, expected_elf):
     finally:
         base.monitor_path = original
     script = out / 'start.resc'
-    script.write_text('\n'.join([*start, 'include ' + mon(pipe)]) + '\n', encoding='utf-8')
-    argv = [str(exe), '--disable-gui', '--hide-analyzers', '--plain', '--config', native(out / 'renode.config'),
+    script.write_text('\n'.join([*start, 'include ' + mon(mailbox)]) + '\n', encoding='utf-8')
+    argv = [str(exe), '--console', '--port', '-1', '--disable-gui', '--hide-analyzers', '--plain',
+            '--config', native(out / 'renode.config'),
             '-e', 'include ' + mon(script) + '; quit']
-    # The Windows process only receives inherited pipes and file paths; it
-    # exposes no monitor, Robot, UART or other host socket.
-    with (out / 'monitor.log').open('xb') as log, sp.Popen(argv, stdin=sp.PIPE, stdout=log, stderr=sp.STDOUT) as child:
-        uart = UartPipe(child, out, inputs)
+    # WSL network isolation does not isolate an interop .exe; explicitly disable
+    # the Renode Monitor socket even when running inside the isolated TAP lab.
+    with (out / 'monitor.log').open('xb') as log, sp.Popen(argv, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT) as child:
+        uart = UartMailbox(child, out)
         try:
-            uart.wait(b'MSH_PIPE_READY')
+            uart.wait(b'MSH_MAILBOX_READY')
             yield uart
-            uart.write(b'quit\n')
-            if child.wait(timeout=10) or b'MSH_PIPE_STOP' not in uart.log.read_bytes().splitlines():
+            uart.write(b'quit')
+            if child.wait(timeout=10) or b'MSH_MAILBOX_STOP' not in uart.log.read_bytes().splitlines():
                 raise RuntimeError('Renode did not stop cleanly')
             checks.check_monitor(air.sc8, out, padding)
             if inputs != {p: base.digest(p) for p in inputs}:

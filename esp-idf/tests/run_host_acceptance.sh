@@ -19,6 +19,7 @@ compile_run provision main/provision.c tests/test_provision.c
 compile_run lan-protocol tests/test_lan_protocol.c main/board_console.c
 compile_run tail-protocol tests/test_tail_services.c main/board_console.c
 "$PYTHON" -B -m unittest discover -s tests -p test_provision_cli.py -v
+"$PYTHON" -B tests/test_headscale_acceptance.py -v
 "$PYTHON" -B tests/test_tail_runtime.py --scratch "$TMP"
 "$PYTHON" -B tests/ble_contract.py
 "$PYTHON" -B tests/dx32_contract.py

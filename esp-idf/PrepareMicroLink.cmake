@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Produce a project-local compatibility build without touching the pinned checkout.
+function(write_microlink_source output source)
+  if(EXISTS "${output}")
+    file(SHA256 "${output}" current)
+  endif()
+  string(SHA256 expected "${source}")
+  if(NOT current STREQUAL expected)
+    file(WRITE "${output}" "${source}")
+  endif()
+endfunction()
+
 function(prepare_microlink_components vendor_dir build_dir result)
   set(component "${vendor_dir}/components/microlink")
   set(input "${component}/src/ml_wg_mgr.c")
@@ -74,20 +84,38 @@ static void wg_netif_add_cb(void *ctx)
   string(SUBSTRING "${source}" ${end} -1 suffix)
   set(source "${prefix}${suffix}")
 
+  # A successful HTTPS/DERP connection is not enough: peers still use the
+  # home region advertised in Hostinfo. Publish a changed HomeDERP even if
+  # WAN UDP/STUN was unavailable. The pinned builder already includes the
+  # STA candidate and the current PreferredDERP in this update.
+  set(coord "${component}/src/ml_coord.c")
+  file(SHA256 "${coord}" digest)
+  if(NOT digest STREQUAL "2d2d0a616bb614e1368a016bff42d87b3d3ce106faf76d01a32ee0ec0a7277f0")
+    message(FATAL_ERROR "MicroLink coordinator changed: revalidate DERP advertisement before building")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${coord}")
+  file(READ "${coord}" coord_source)
+  string(REPLACE [=[    if (ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
+        ESP_LOGD(TAG, "No STUN endpoints yet, skipping endpoint update");
+        return 0;  /* Nothing to send */
+    }]=] [=[    if (!ml->netinfo_dirty && ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
+        ESP_LOGD(TAG, "No STUN endpoints or NetInfo change, skipping endpoint update");
+        return 0;
+    }]=] coord_source "${coord_source}")
+  string(REPLACE [=[            /* Send initial endpoint update if STUN already completed.
+             * (STUN runs concurrently and may have results by now.) */
+            if (ml->stun_public_ip != 0 || ml->stun_has_ipv6) {]=] [=[            /* NetInfo must reach peers even with blocked UDP/STUN. */
+            if (ml->netinfo_dirty || ml->stun_public_ip != 0 || ml->stun_has_ipv6) {]=]
+    coord_source "${coord_source}")
+
   file(MAKE_DIRECTORY "${build_dir}")
   file(GLOB_RECURSE upstream_files LIST_DIRECTORIES false RELATIVE "${component}" CONFIGURE_DEPENDS "${component}/*")
   foreach(path IN LISTS upstream_files)
-    if(NOT path STREQUAL "src/ml_wg_mgr.c")
+    if(NOT path STREQUAL "src/ml_wg_mgr.c" AND NOT path STREQUAL "src/ml_coord.c")
       configure_file("${component}/${path}" "${build_dir}/microlink/${path}" COPYONLY)
     endif()
   endforeach()
-  set(output "${build_dir}/microlink/src/ml_wg_mgr.c")
-  if(EXISTS "${output}")
-    file(SHA256 "${output}" current)
-  endif()
-  string(SHA256 expected "${source}")
-  if(NOT current STREQUAL expected)
-    file(WRITE "${output}" "${source}")
-  endif()
+  write_microlink_source("${build_dir}/microlink/src/ml_wg_mgr.c" "${source}")
+  write_microlink_source("${build_dir}/microlink/src/ml_coord.c" "${coord_source}")
   set(${result} "${build_dir}/microlink;${build_dir}/microlink/components/wireguard_lwip" PARENT_SCOPE)
 endfunction()

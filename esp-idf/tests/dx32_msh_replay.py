@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bumble DX32 profile driven by byte-exact Renode USART1 captures, not a live MSH."""
+"""Virtual DX32 GATT peripheral used with captured or live Blue Pill UART."""
 import asyncio
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
@@ -11,7 +11,8 @@ from threading import Thread
 # The pinned Bumble package lives in the isolated Linux test environment.
 from bumble.link import LocalLink  # pyright: ignore[reportMissingImports]
 from bumble.transport.tcp_server import open_tcp_server_transport_with_socket  # pyright: ignore[reportMissingImports]
-from run_esp_emu_dx32 import CENTRAL, DECOY, TARGET, Peripheral, VirtualController, verify_discovery
+from run_esp_emu_dx32 import (CENTRAL, DECOY, TARGET, USB_PASSKEY, PasskeyKeyboard, Peripheral,
+                            VirtualController, console_capture, verify_authenticated_pairing, verify_discovery)
 from run_msh_source import STEPS, sha, verify
 
 
@@ -36,6 +37,8 @@ def capture_steps(path):
 
 
 class ReplayPeer:
+    passkey_marker = USB_PASSKEY
+
     def __init__(self, loop, port, stop, target, decoy):
         self.loop, self.port, self.stop = loop, port, stop
         self.target, self.decoy = target, decoy
@@ -52,12 +55,30 @@ class ReplayPeer:
     async def ready(self):
         while not self.target.subscriptions and not self.target.disconnections:
             await asyncio.sleep(0.02)
-        verify_discovery(self.target)
         assert len(self.target.connections) == 1 and not self.decoy.connections
+        verify_discovery(self.target, encrypted=self.secure)
+        return verify_authenticated_pairing(self.target) if self.secure else None
+
+    @property
+    def secure(self):
+        return isinstance(self.target.pairing, PasskeyKeyboard)
+
+    async def enter_passkey(self, passkey):
+        keyboard = self.target.pairing
+        assert isinstance(keyboard, PasskeyKeyboard)
+        while not keyboard.requests and not self.target.disconnections:
+            await asyncio.sleep(0.02)
+        assert not self.target.disconnections and keyboard.requests == 1
+        assert not self.target.att and not self.target.subscriptions and not self.target.paired
+        keyboard.input.set_result(passkey)
+        proof = await self.ready()
+        assert keyboard.requests == 1 and proof is not None
+        return proof
 
     async def expect_input(self, expected):
         while True:
-            actual = b''.join(self.target.writes)
+            assert all(encrypted == self.secure for _, encrypted in self.target.writes)
+            actual = b''.join(payload for payload, _ in self.target.writes)
             if not expected.startswith(actual):
                 raise AssertionError(f'FFE1 differs from UART input: expected {expected!r}, got {actual!r}')
             if actual == expected:
@@ -67,17 +88,37 @@ class ReplayPeer:
     async def emit(self, payload):
         for start in range(0, len(payload), 19):
             chunk = payload[start:start + 19]
-            self.target.record('ffe2-notify', hex=chunk.hex())
-            await self.target.device.notify_subscriber(self.target.connections[0], self.target.tx, chunk)
+            connection = self.target.connections[0]
+            encrypted = bool(connection.encryption)
+            assert encrypted == self.secure
+            self.target.record('ffe2-notify', hex=chunk.hex(), encrypted=encrypted)
+            await self.target.device.notify_subscriber(connection, self.target.tx, chunk)
             await asyncio.sleep(0.04)
 
     async def disconnect(self):
         await self.target.connections[0].disconnect()
+        await self.wait_for_disconnect()
+
+    async def wait_for_disconnect(self):
+        while not self.target.disconnections:
+            await asyncio.sleep(0.02)
         assert len(self.target.disconnections) == 1 and not self.decoy.connections
+
+    async def advertise_again(self):
+        peer = self.target
+        assert len(peer.connections) == len(peer.disconnections) == 1
+        # Reset only this fixture's per-link assertions. Keep the HCI/ATT
+        # evidence continuous and reuse the same peripheral and BLE address.
+        for records in (peer.connections, peer.disconnections, peer.att,
+                        peer.smp, peer.subscriptions, peer.writes, peer.paired, peer.pairing_failures):
+            records.clear()
+        if isinstance(peer.pairing, PasskeyKeyboard):
+            peer.pairing.reset()
+        await peer.advertise()
 
 
 @contextmanager
-def replay_peer(trace_path):
+def replay_peer(trace_path, *, secure=False):
     """Own the localhost HCI socket and BLE loop until the emulator has stopped."""
     if version('bumble') != '0.0.236':
         raise RuntimeError('this fixture requires bumble==0.0.236')
@@ -94,7 +135,7 @@ def replay_peer(trace_path):
                 controller = VirtualController(trace, host_source=transport.source, host_sink=transport.sink,
                                                public_address=CENTRAL, link=link)
                 controller.random_address = controller.public_address
-                target = Peripheral(link, TARGET, trace)
+                target = Peripheral(link, TARGET, trace, passkey=secure)
                 decoy = Peripheral(link, DECOY, trace)
                 await asyncio.wait_for(target.start(), 2)
                 await asyncio.wait_for(decoy.start(), 2)

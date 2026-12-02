@@ -12,7 +12,7 @@ The emulator's GDB stub otherwise listens on all interfaces.
 """
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import importlib.util
 from importlib.metadata import version
@@ -23,6 +23,7 @@ import re
 import shlex
 import socket
 import sys
+import tempfile
 import traceback
 
 from bumble import gatt, hci, smp
@@ -38,6 +39,7 @@ CENTRAL = '02:00:00:00:00:42'
 TARGET = '02:00:00:00:00:32'
 DECOY = '02:00:00:00:00:33'
 FATAL = re.compile(rb'assert failed|Guru Meditation|watchdog got triggered|PANIC:|Backtrace:', re.I)
+USB_PASSKEY = re.compile(rb'DX32 BLE passkey ([0-9]{6})\r?\n')
 BOARD_IO = "'dx32_bridge.c'::io"
 BOARD_HOST = "'dx32_bridge.c'::host"
 # esp-emulator v1.3.0 tools/bumble_test.py: controller housekeeping for
@@ -68,7 +70,9 @@ class VirtualController(Controller):
 
     def on_packet(self, packet):
         parsed = hci.HCI_Packet.from_bytes(packet)
-        event(self.trace, 'h4', direction='guest->controller', hex=packet.hex(),
+        contains_key = isinstance(parsed, (hci.HCI_LE_Enable_Encryption_Command,
+                                           hci.HCI_LE_Long_Term_Key_Request_Reply_Command))
+        event(self.trace, 'h4', direction='guest->controller', hex=None if contains_key else packet.hex(),
               packet=getattr(parsed, 'name', type(parsed).__name__))
         super().on_hci_packet(parsed)
 
@@ -104,22 +108,38 @@ class RejectPairing(PairingDelegate):
         return False
 
 
+class PasskeyKeyboard(PairingDelegate):
+    def __init__(self):
+        super().__init__(io_capability=PairingDelegate.KEYBOARD_INPUT_ONLY)
+        self.reset()
+
+    def reset(self):
+        self.input = asyncio.get_running_loop().create_future()
+        self.requests = 0
+
+    async def get_number(self):
+        self.requests += 1
+        return await self.input
+
+
 class Peripheral:
-    def __init__(self, link, address, trace):
+    def __init__(self, link, address, trace, *, passkey=False):
         self.address = address
         self.trace = trace
-        self.att = []
+        self.att: list[tuple[bytes, bool]] = []
         self.smp = []
         self.connections = []
         self.disconnections = []
         self.subscriptions = []
-        self.writes = []
+        self.writes: list[tuple[bytes, bool]] = []
+        self.paired = []
+        self.pairing_failures = []
         self.controller = Controller(address, public_address=address, link=link)
         self.device = Device.with_hci('DX32 fixture', hci.Address(address),
                                       self.controller, self.controller)
-        self.pairing = RejectPairing()
+        self.pairing = PasskeyKeyboard() if passkey else RejectPairing()
         self.device.pairing_config_factory = lambda _: PairingConfig(
-            delegate=self.pairing, sc=False, mitm=False, bonding=False)
+            delegate=self.pairing, sc=passkey, mitm=passkey, bonding=False)
         self.device.on('connection', self.connected)
         self.rx = Characteristic('FFE1', Characteristic.Properties.WRITE,
                                  Characteristic.Permissions.WRITEABLE)
@@ -140,13 +160,14 @@ class Peripheral:
 
         def observe_gatt(bearer, pdu):
             wire = bytes(pdu)
-            self.att.append(wire)
-            self.record('att-rx', hex=wire.hex())
+            encrypted = bool(bearer.encryption)
+            self.att.append((wire, encrypted))
+            self.record('att-rx', hex=wire.hex(), encrypted=encrypted)
             orig_gatt(bearer, pdu)
 
         def security(connection, pdu):
             self.smp.append(pdu)
-            self.record('smp-rx', hex=pdu.hex())
+            self.record('smp-rx', opcode=int(pdu[0]))
             orig_smp(connection, pdu)
 
         server.on_gatt_pdu = observe_gatt
@@ -163,6 +184,9 @@ class Peripheral:
         # LocalLink uses this address for the LE ACL source. Align it with
         # the public advertising and connection address (upstream pattern).
         self.controller.random_address = self.controller.public_address
+        await self.advertise()
+
+    async def advertise(self):
         await self.device.start_advertising(own_address_type=hci.OwnAddressType.PUBLIC,
                                             advertising_interval_min=20,
                                             advertising_interval_max=20,
@@ -174,6 +198,15 @@ class Peripheral:
         self.record('connection', peer=str(connection.peer_address), address_type=int(connection.peer_address.address_type),
                     handle=connection.handle)
         connection.on('disconnection', self.disconnected)
+        connection.on('pairing_failure', self.pairing_failures.append)
+
+        def paired(keys):
+            proof = {'sc': bool(connection.sc), 'authenticated': bool(keys.ltk and keys.ltk.authenticated),
+                     'encrypted': bool(connection.encryption), 'key_size': len(keys.ltk.value) if keys.ltk else 0}
+            self.paired.append(proof)
+            self.record('pairing', **proof)
+
+        connection.on('pairing', paired)
 
     def disconnected(self, reason):
         self.disconnections.append(reason)
@@ -184,9 +217,10 @@ class Peripheral:
         self.record('subscription', notify=notify, indicate=indicate,
                     encrypted=bool(bearer.encryption))
 
-    def written(self, _connection, value):
-        self.writes.append(value)
-        self.record('ffe1-write', hex=value.hex())
+    def written(self, connection, value):
+        encrypted = bool(connection.encryption)
+        self.writes.append((value, encrypted))
+        self.record('ffe1-write', hex=value.hex(), encrypted=encrypted)
 
 
 async def wait_for(emu, serial, predicate, description, timeout=15):
@@ -201,7 +235,7 @@ async def wait_for(emu, serial, predicate, description, timeout=15):
         await asyncio.sleep(0.03)
 
 
-def verify_discovery(peer):
+def verify_discovery(peer, *, encrypted=False):
     # ATT: Find By Type Value(2800, FFE0), Read By Type(2803), Find
     # Information(FFE2 descriptors), then Write Request(CCCD, 0x0001).
     def handle(number):
@@ -213,13 +247,53 @@ def verify_discovery(peer):
         b'\x04' + handle(peer.tx.handle + 1) + handle(peer.service.end_group_handle),
         b'\x12' + handle(peer.cccd) + b'\x01\x00',
     )
+    require(all(state == encrypted for _, state in peer.att), 'ATT ran with unexpected link security')
+    received = [wire for wire, _ in peer.att]
     pos = 0
     for packet in packets:
-        require(packet in peer.att[pos:], f'missing ordered ATT request {packet.hex()}')
-        pos = peer.att.index(packet, pos) + 1
+        require(packet in received[pos:], f'missing ordered ATT request {packet.hex()}')
+        pos = received.index(packet, pos) + 1
     require(len(peer.subscriptions) == 1 and peer.subscriptions[0][1:] == (True, False),
             'FFE2 was not subscribed for notifications exactly once')
-    require(not peer.subscriptions[0][0].encryption and not peer.smp, 'opt-in did not run on an unsecured link')
+
+    require(bool(peer.subscriptions[0][0].encryption) == encrypted, 'unexpected subscription security')
+    if not encrypted:
+        require(not peer.smp, 'unsecured opt-in initiated SMP')
+
+
+def verify_authenticated_pairing(peer):
+    require(peer.paired == [{'sc': True, 'authenticated': True, 'encrypted': True, 'key_size': 16}],
+            'peripheral did not complete authenticated LE Secure Connections')
+    require(not peer.pairing_failures, 'unexpected SMP failure on the authenticated link')
+    return dict(peer.paired[0])
+
+
+@contextmanager
+def console_capture(path, *, mask_passkey):
+    if not mask_passkey:
+        with path.open('wb') as log:
+            yield path, log
+        return
+
+    class Reader:
+        def stat(self):
+            return Path(f'/proc/self/fd/{raw.fileno()}').stat()
+
+        def read_bytes(self):
+            # A new read-only file description does not move the guest's write offset.
+            return Path(f'/proc/self/fd/{raw.fileno()}').read_bytes()
+
+        def __str__(self):
+            return str(path)
+
+    # Never write the full USB console to the evidence volume in passkey
+    # mode. The raw temporary FD is unnamed and closed even on failure.
+    with tempfile.TemporaryFile(dir=Path.home() / '.cache') as raw:
+        reader = Reader()
+        try:
+            yield reader, raw
+        finally:
+            path.write_bytes(re.sub(rb'(DX32 BLE passkey )[0-9]{1,6}', rb'\1[REDACTED]', reader.read_bytes()))
 
 
 async def observe_mailbox(paths, port, out, phase, *, ready, payload=b'', handles=None):
@@ -284,7 +358,8 @@ async def verify_notification_replay(paths, gdb_port, out, emu, serial, target, 
 async def run_case(args, mode, paths, provision, replay):
     out = args.out / mode
     out.mkdir()
-    serial = out / 'console.log'
+    serial_path = out / 'console.log'
+    passkey_mode = mode in ('authenticated-passkey', 'wrong-passkey')
     config = out / 'esp-emu.json'
     config.write_text('{"autoupdate":false}\n', encoding='ascii')
     with closing(socket.socket()) as listen, (out / 'trace.jsonl').open('w', encoding='utf-8') as trace:
@@ -300,7 +375,7 @@ async def run_case(args, mode, paths, provision, replay):
                                            host_sink=transport.sink, public_address=CENTRAL, link=link)
             controller.random_address = controller.public_address
             first = Peripheral(link, TARGET, trace)
-            second = Peripheral(link, DECOY, trace)
+            second = Peripheral(link, DECOY, trace, passkey=passkey_mode)
             await asyncio.wait_for(first.start(), 5)
             await asyncio.wait_for(second.start(), 5)
             # Change the USB-selected address between runs, not the advertiser order.
@@ -314,7 +389,7 @@ async def run_case(args, mode, paths, provision, replay):
                     gdb_port = reserve.getsockname()[1]
                 command.extend(('--gdb', str(gdb_port)))
             (out / 'argv.txt').write_text(shlex.join(command) + '\n', encoding='utf-8')
-            with serial.open('wb') as log, (out / 'emulator.log').open('wb') as diag:
+            with console_capture(serial_path, mask_passkey=passkey_mode) as (serial, log), (out / 'emulator.log').open('wb') as diag:
                 emu = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                                                            stdout=log, stderr=diag)
                 if emu.stdin is None:
@@ -340,6 +415,36 @@ async def run_case(args, mode, paths, provision, replay):
                     if gdb_port is not None:
                         await asyncio.sleep(0.2)
                         observations['rejected'] = await observe_mailbox(paths, gdb_port, out, 'rejected', ready=False)
+                elif isinstance(target.pairing, PasskeyKeyboard):
+                    output = await wait_for(emu, serial, lambda _: target.pairing.requests or target.disconnections,
+                                            'keyboard passkey request')
+                    require(not target.disconnections, 'guest disconnected before keyboard input')
+                    match = USB_PASSKEY.search(output)
+                    if match is None:
+                        output = await wait_for(emu, serial, USB_PASSKEY.search, 'fresh USB passkey')
+                        match = USB_PASSKEY.search(output)
+                    if match is None or len(USB_PASSKEY.findall(output)) != 1:
+                        raise RuntimeError('expected exactly one USB passkey')
+                    require(not target.att and not target.paired, 'ATT ran before keyboard entry')
+                    number = int(match.group(1))
+                    target.pairing.input.set_result((number + 1) % 1_000_000 if mode == 'wrong-passkey' else number)
+                    if mode == 'wrong-passkey':
+                        await wait_for(emu, serial, lambda _: bool(target.disconnections), 'disconnect after wrong passkey')
+                        require(not target.att and not target.paired and not target.subscriptions,
+                                'incorrect passkey reached the application')
+                        require(target.pairing_failures or any(p[0] == smp.CommandCode.PAIRING_FAILED for p in target.smp),
+                                'wrong-passkey run lacked an SMP failure')
+                        if gdb_port is not None:
+                            await asyncio.sleep(0.2)
+                            observations['rejected'] = await observe_mailbox(paths, gdb_port, out, 'rejected', ready=False)
+                    else:
+                        await wait_for(emu, serial, lambda _: bool(target.subscriptions or target.disconnections),
+                                       'authenticated FFE2 CCCD write')
+                        verify_authenticated_pairing(target)
+                        verify_discovery(target, encrypted=True)
+                        if gdb_port is not None:
+                            observations.update(await verify_notification_replay(paths, gdb_port, out, emu, serial, target, replay))
+                    require(target.pairing.requests == 1, 'expected one keyboard entry')
                 else:
                     await wait_for(emu, serial, lambda _: bool(target.subscriptions or target.disconnections), 'FFE2 CCCD write')
                     verify_discovery(target)
@@ -369,6 +474,7 @@ async def run_case(args, mode, paths, provision, replay):
         return {'att_rx': len(target.att), 'smp_rx': len(target.smp), 'selected_address': target.address,
                 'decoy_connections': len(decoy.connections), 'target_connections': len(target.connections),
                 'subscriptions': len(target.subscriptions), 'ffe1_writes': len(target.writes),
+                'pairing': target.paired, 'pairing_failures': len(target.pairing_failures),
                 'mailbox_observations': observations}
 
 
@@ -378,6 +484,7 @@ def main():
         parser.add_argument(f'--{name}', required=True, type=Path)
     parser.add_argument('--gdb', type=Path, help='matching Xtensa GDB, read-only in an isolated loopback namespace')
     parser.add_argument('--msh-captures', type=Path, help='original Renode USART1 capture directory')
+    parser.add_argument('--passkey-cases', action='store_true', help='also verify correct and incorrect USB passkey entry')
     args = parser.parse_args()
     if bool(args.gdb) != bool(args.msh_captures):
         parser.error('--gdb and --msh-captures must be supplied together')
@@ -409,8 +516,11 @@ def main():
     if args.gdb:
         report['network_namespace'] = str(Path('/proc/self/ns/net').readlink())
         report['network_interfaces'] = [name for _, name in socket.if_nameindex()]
+    modes = ('default-secure', 'unsecured-opt-in')
+    if args.passkey_cases:
+        modes += ('authenticated-passkey', 'wrong-passkey')
     try:
-        for mode in ('default-secure', 'unsecured-opt-in'):
+        for mode in modes:
             try:
                 counts = asyncio.run(run_case(args, mode, paths, provision, replay))
                 report['cases'][mode] = {'result': 'PASS', **counts}
