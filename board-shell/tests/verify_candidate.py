@@ -203,6 +203,25 @@ def verify_image(out, image):
         require(rebuilt.read_bytes() == image, 'zephyr.bin does not match the verified zephyr.elf')
 
 
+def verify_http(out):
+    with (out / 'zephyr.elf').open('rb') as stream:
+        elf = ELFFile(stream)
+        symbols = {s.name for s in elf.get_section_by_name('.symtab').iter_symbols()}
+        require({'board_http_start', 'http_worker', 'http_parser_execute'} <= symbols,
+                'Production HTTP TLS-PSK service or parser missing from ELF')
+        require(not {'_shell_http', 'shell_backend_telnet', 'http_server_start'} & symbols,
+                'Unexpected standalone HTTP or Telnet server in ELF')
+    config = set((out / '.config').read_text(encoding='utf-8').splitlines())
+    require({'CONFIG_HTTP_PARSER_STRICT=y', 'CONFIG_HTTP_PARSER_MAX_HEADER_SIZE=2048',
+             'CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=2048',
+             'CONFIG_NET_SOCKETS_TLS_MAX_CONTEXTS=4', 'CONFIG_NET_MAX_CONTEXTS=16',
+             'CONFIG_NET_MAX_CONN=16'} <= config,
+            'Missing strict HTTP header cap, TLS contexts or TCP close capacity')
+    require(not {'CONFIG_TEST_RANDOM_GENERATOR=y', 'CONFIG_TEST_CSPRNG_GENERATOR=y',
+                 'CONFIG_HTTP_SERVER=y', 'CONFIG_SHELL_BACKEND_TELNET=y'} & config,
+            'Fixture RNG or a plaintext server is enabled in ESP firmware')
+
+
 def credentials_absent(image):
     # Use the existing DPAPI reader under the current Windows user. Never print secret values.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -223,10 +242,13 @@ def main():
     parser.add_argument('--check-credentials', action='store_true', help='Scan with local DPAPI credentials')
     parser.add_argument('--terminal-v1', action='store_true', help='Require the native TLS shell instance')
     parser.add_argument('--ble', action='store_true', help='Require the BLE and native TLS shell instances')
+    parser.add_argument('--http', action='store_true', help='Require the board HTTP TLS-PSK service')
     args = parser.parse_args()
     out = args.zephyr_output.resolve()
     errors = verify_config(out, args.ble) + check_dts(out)
     try:
+        if args.http:
+            verify_http(out)
         roots, subcommands, instances = linked_registrations(out, args.ble)
     except (KeyError, ValueError) as exc:
         raise SystemExit(f'Invalid ELF registration: {exc}') from None
@@ -260,6 +282,8 @@ def main():
     print('Config, USB device tree, ELF shell instances and command sets, and matched BIN: PASS')
     if args.ble:
         print('BLE LESC GATT registration, volatile bonding, Wi-Fi coexistence and crypto locks: PASS')
+    if args.http:
+        print('HTTP TLS-PSK worker and strict 2048-byte parser linked: PASS')
     print(f'{path}: {len(image)} bytes; SHA-256 {hashlib.sha256(image).hexdigest()}')
 
 

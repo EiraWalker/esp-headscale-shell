@@ -16,9 +16,11 @@
 #include <zephyr/version.h>
 
 #include "board_ble_shell.h"
+#include "board_http.h"
 #include "board_lan_commands.h"
 
 #define PORT 2323
+#define HTTP_PORT 8443
 #define PSK_TAG 1
 #define PSK_LEN 32
 #define MAX_FRAME (2 + 32 + 63 + PSK_LEN)
@@ -458,24 +460,47 @@ static void serve_client(int fd)
 	}
 }
 
-static int serve_lan(const char *ip)
+static int open_tls_listener(const char *ip, uint16_t port, int backlog)
 {
 	const sec_tag_t tag = PSK_TAG;
 	const int suite = TLS_PSK_AES128_GCM_SHA256;
-	struct net_sockaddr_in addr = { .sin_family = NET_AF_INET, .sin_port = net_htons(PORT) };
+	struct net_sockaddr_in addr = { .sin_family = NET_AF_INET, .sin_port = net_htons(port) };
+	int err = net_addr_pton(NET_AF_INET, ip, &addr.sin_addr);
+
+	if (err < 0) {
+		return err;
+	}
 	int fd = zsock_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TLS_1_2);
 
 	if (fd < 0) {
 		return -errno;
 	}
-	if (net_addr_pton(NET_AF_INET, ip, &addr.sin_addr) ||
-	    zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_SEC_TAG_LIST, &tag, sizeof(tag)) < 0 ||
+	if (zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_SEC_TAG_LIST, &tag, sizeof(tag)) < 0 ||
 	    zsock_setsockopt(fd, ZSOCK_SOL_TLS, ZSOCK_TLS_CIPHERSUITE_LIST, &suite, sizeof(suite)) < 0 ||
-	    zsock_bind(fd, (struct net_sockaddr *)&addr, sizeof(addr)) < 0 || zsock_listen(fd, 2) < 0) {
-		int err = -errno;
+	    zsock_bind(fd, (struct net_sockaddr *)&addr, sizeof(addr)) < 0 ||
+	    zsock_listen(fd, backlog) < 0) {
+		err = -errno;
 
 		zsock_close(fd);
 		return err;
+	}
+	return fd;
+}
+
+static int serve_lan(const char *ip)
+{
+	int fd = open_tls_listener(ip, PORT, 2);
+
+	if (fd < 0) {
+		return fd;
+	}
+	int http = open_tls_listener(ip, HTTP_PORT, 1);
+
+	if (http >= 0) {
+		board_http_start(http);
+		printk("BOARD HTTP TLS ready %s:%d\n", ip, HTTP_PORT);
+	} else {
+		printk("BOARD HTTP TLS unavailable: %d\n", http);
 	}
 	printk("BOARD TLS ready %s:%d\n", ip, PORT);
 	for (;;) {

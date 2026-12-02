@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/interrupt-controller/intel-ioapic.h>
+
+/* Match the Q35 PCI INTx GSI for the fixed e1000 slot 02.0 in the launcher. */
+&eth0 {
+	interrupts = <22 IRQ_TYPE_LOWEST_LEVEL_HIGH 3>;
+};

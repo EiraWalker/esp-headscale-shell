@@ -38,6 +38,8 @@
 !/board-shell/src/board_ble_shell.c
 !/board-shell/src/board_ble_shell.h
 !/board-shell/src/board_crypto_threading.h
+!/board-shell/src/board_http.c
+!/board-shell/src/board_http.h
 !/board-shell/tests/
 /board-shell/tests/*
 !/board-shell/tests/CMakeLists.txt
@@ -47,6 +49,14 @@
 !/board-shell/tests/ble_terminal_fixture.conf
 !/board-shell/tests/ble_terminal_fixture.ld
 !/board-shell/tests/run_terminal_fixture.py
+!/board-shell/tests/launch_network_fixture.py
+!/board-shell/tests/run_network_fixture.py
+!/board-shell/tests/network/
+/board-shell/tests/network/*
+!/board-shell/tests/network/CMakeLists.txt
+!/board-shell/tests/network/app.overlay
+!/board-shell/tests/network/network_fixture.c
+!/board-shell/tests/network/prj.conf
 !/board-shell/tests/shell_completion_layout_test.c
 !/board-shell/tests/terminal_fixture.c
 !/board-shell/tests/terminal_fixture.conf
@@ -86,6 +96,13 @@
 !/artifacts/zephyr-esp32s3-live-baseline.bin
 !/artifacts/zephyr-esp32s3-common-shell-candidate.bin
 !/artifacts/zephyr-esp32s3-native-terminal.bin
+!/headscale-gateway/
+/headscale-gateway/*
+!/headscale-gateway/README.md
+!/headscale-gateway/gateway.py
+!/headscale-gateway/test_gateway.py
+!/headscale-gateway/run_lab.py
+!/headscale-gateway/run_msh_source.py
 !/artifacts/usb-serial-bridge-0.2.0-unsigned.apk
 !/artifacts/usb-serial-probe-unsigned.apk
 !/artifacts/usb-serial-binder.jar
