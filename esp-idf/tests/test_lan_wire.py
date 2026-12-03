@@ -13,7 +13,7 @@ import time
 KEY = bytes(range(32))
 IDENTITY = 'zephyr-shell'
 CIPHER = 'PSK-AES128-GCM-SHA256'
-PROMPT = b'zephyr> '
+PROMPT = b'esp-idf> '
 ACK = b'ZEPHYR TERMINAL 1\r\n'
 
 
@@ -94,7 +94,7 @@ def probe(endpoint):
         peer.sendall(b'32Rboard ping sized-token\n')
         read_expected(peer, b'board ping sized-token\r\nPONG sized-token\r\n' + PROMPT)
         peer.sendall(b'board echo width-control-1234\n')
-        read_expected(peer, b'board echo width-control\r\n-1234\r\nECHO width-control-1234\r\n' + PROMPT)
+        read_expected(peer, b'board echo width-contro\r\nl-1234\r\nECHO width-control-1234\r\n' + PROMPT)
 
     with connect(endpoint) as peer:
         read_expected(peer, PROMPT)

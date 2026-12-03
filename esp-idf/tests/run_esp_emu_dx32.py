@@ -394,7 +394,7 @@ async def run_case(args, mode, paths, provision, replay):
                                                            stdout=log, stderr=diag)
                 if emu.stdin is None:
                     raise RuntimeError('no emulated USB stdin')
-                await wait_for(emu, serial, lambda b: b'zephyr> ' in b, 'USB console prompt', 30)
+                await wait_for(emu, serial, lambda b: b'esp-idf> ' in b, 'USB console prompt', 30)
                 emu.stdin.write(b'board msh\n')
                 await emu.stdin.drain()
                 await wait_for(emu, serial, lambda b: b'MSH READY' in b, 'USB MSH frame prompt')

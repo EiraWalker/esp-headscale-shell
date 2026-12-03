@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BOARD_CONSOLE_PROMPT "zephyr> "
+#define BOARD_CONSOLE_PROMPT "esp-idf> "
 #define BOARD_CONSOLE_LINE_SIZE 192  /* Legacy line, including terminator. */
 #define BOARD_CONSOLE_EDITOR_SIZE 256
 #define BOARD_CONSOLE_VALUE_SIZE 96

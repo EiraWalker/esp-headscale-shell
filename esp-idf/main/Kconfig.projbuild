@@ -5,4 +5,11 @@ config BOARD_WIFI_SSID
     help
         The on-wire compatibility frame must contain this exact SSID. The Wi-Fi
         password, shell PSK and Tailnet enrollment data are never build settings.
+
+config BOARD_TAILNET_NAME
+    string "Tailnet node hostname"
+    default "esp32s3-shell"
+    help
+        Use a different hostname for a separate virtual board connecting to
+        the same controller. The machine identity is still stored in NVS.
 endmenu

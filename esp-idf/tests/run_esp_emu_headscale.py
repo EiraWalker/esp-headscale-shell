@@ -378,6 +378,8 @@ def check_overlay(allowed, denied, vpn):
                                     (80, head, b'<a href=/healthz>Health</a>')):
         code, response = through_peer(allowed, vpn, port, payload, expected)
         assert not code and expected in response, (port, code, response)
+        if port == 23:
+            assert b'esp-idf> ' in response, 'missing native ESP-IDF Telnet prompt'
     print('Allowed peer received native Telnet PONG and HTTP page/health over WireGuard', flush=True)
     denied_results = {}
     for port, payload in ((23, ping), (80, health)):
@@ -907,7 +909,7 @@ def main():
             if msh is not None and args.secure_msh:
                 serial, log = stack.enter_context(msh.console_capture(serial_path, mask_passkey=True))
             emu = stack.enter_context(owned(argv, log, stdin=sp.PIPE, env=env))
-            marker(emu, serial, b'zephyr> ')
+            marker(emu, serial, b'esp-idf> ')
             provision(emu, serial, board.wifi_frame(SSID, PASSWORD, KEY))
             print('Virtual WPA2/DHCP and USB LAN provisioning passed', flush=True)
             feed(emu, b'board tailnet\n')

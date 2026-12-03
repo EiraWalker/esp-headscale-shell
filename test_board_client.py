@@ -29,11 +29,13 @@ class TransportFixtures(unittest.TestCase):
 
     def test_payload_suffix_is_not_prompt(self):
         class Stream:
-            def __init__(self):
-                self.data = iter([b'VALUE zephyr> ', b'\r\nzeph', b'yr> '])
+            def __init__(self, prompt):
+                self.data = iter([b'VALUE ' + prompt, b'\r\n' + prompt[:4], prompt[4:], b''])
             def recv(self, size):
                 return next(self.data)
-        self.assertEqual(board.read_prompt(Stream()), 'VALUE zephyr> \r\n')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(board.read_prompt(Stream(prompt)), 'VALUE ' + prompt.decode('ascii') + '\r\n')
 
     @unittest.skipUnless(getattr(ssl, 'HAS_PSK', False), 'needs OpenSSL PSK')
     def test_stored_credentials_are_not_opened_for_a_different_endpoint(self):
@@ -51,7 +53,9 @@ class TransportFixtures(unittest.TestCase):
                      and importlib.util.find_spec('winpty'), 'needs Windows ConPTY, pywinpty and OpenSSL PSK')
 class WindowsWifiTerminal(unittest.TestCase):
     def test_native_terminal_negotiates_and_translates_console_keys(self):
-        self.exercise_terminal('zephyr')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.exercise_terminal('zephyr', prompt)
 
     @unittest.skipUnless(shutil.which('pwsh'), 'needs PowerShell for the public launcher')
     def test_powershell_generic_tls_prompts_for_separate_psk_and_has_no_probe(self):
@@ -59,12 +63,19 @@ class WindowsWifiTerminal(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('pwsh'), 'needs PowerShell for the public launcher')
     def test_powershell_command_keeps_the_line_protocol(self):
-        self.exercise_terminal('command')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.exercise_terminal('command', prompt)
+
+    def test_legacy_interactive_displays_the_prompt_received_from_the_peer(self):
+        self.exercise_terminal('legacy', b'esp-idf> ')
 
     def test_native_terminal_explains_old_firmware_without_falling_back(self):
-        self.exercise_terminal('mismatch')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.exercise_terminal('mismatch', prompt)
 
-    def exercise_terminal(self, mode):
+    def exercise_terminal(self, mode, prompt=b'zephyr> '):
         from winpty import Backend, PtyProcess
 
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -89,6 +100,8 @@ class WindowsWifiTerminal(unittest.TestCase):
                 )
                 args = [sys.executable, '-X', 'utf8', '-c', bootstrap, str(Path(board.__file__)), 'lan',
                         '--host', '127.0.0.1', '--port', port, '--prompt-psk']
+                if mode == 'legacy':
+                    args.extend(['--mode', 'legacy'])
             terminal = PtyProcess.spawn(args, dimensions=(25, 100), backend=Backend.ConPTY)
             self.addCleanup(terminal.close, True)
             changes = queue.Queue()
@@ -137,18 +150,33 @@ class WindowsWifiTerminal(unittest.TestCase):
                 peer.settimeout(4)
                 with ctx.wrap_socket(peer, server_side=True) as tls, tls.makefile('rb') as stream:
                     if mode == 'command':
-                        tls.sendall(b'zephyr> ')
+                        tls.sendall(prompt)
                         self.assertEqual(stream.readline(), b'board status\n')
-                        tls.sendall(b'ready\r\nzephyr> ')
+                        other = b'esp-idf> ' if prompt == b'zephyr> ' else b'zephyr> '
+                        tls.sendall(other)
+                        tls.sendall(b'\r\nready\r\n' + prompt)
                         self.assertNotIn(KEY.hex(), until('ready'))
                         self.assertEqual(tls.recv(1), b'')
                         self.assertEqual(wait_for_exit(), 0)
                         return
+                    if mode == 'legacy':
+                        tls.sendall(prompt)
+                        until(prompt.decode('ascii'))
+                        terminal.write('board status\r')
+                        self.assertEqual(stream.readline(), b'board status\n')
+                        tls.sendall(b'ready\r\n' + prompt)
+                        self.assertIn('ready', until(prompt.decode('ascii')))
+                        terminal.write(':quit\r')
+                        self.assertEqual(tls.recv(1), b'')
+                        self.assertEqual(wait_for_exit(), 0)
+                        return
                     if mode != 'raw':
-                        tls.sendall(b'zephyr> ')
+                        tls.sendall(prompt[:3])
+                        tls.sendall(prompt[3:])
                         self.assertEqual(stream.readline(), b':terminal-v1\n')
                     if mode == 'mismatch':
-                        tls.sendall(b'Command not available over TLS; type help\r\nzephyr> ')
+                        tls.sendall(b'Command not available over TLS; type help\r\n' + prompt[:3])
+                        tls.sendall(prompt[3:])
                         until('does not support the native TLS terminal')
                         self.assertEqual(tls.recv(1), b'')
                         self.assertEqual(wait_for_exit(), 1)
@@ -159,12 +187,12 @@ class WindowsWifiTerminal(unittest.TestCase):
                     self.assertNotIn('ZEPHYR TERMINAL 1', output)
                     self.assertNotIn(KEY.hex(), output)
                     self.assertIn('\x1b[32m', output)
-                    tls.sendall(b'\r\nzephyr> \xff UTF-8: \xe4')
+                    tls.sendall(b'\r\n' + prompt + b'\xff UTF-8: \xe4')
                     time.sleep(.05)
                     tls.sendall(b'\xb8\xad\r\nnext-line')
                     output = until('next-line')
                     self.assertIn('UTF-8: 中', output)
-                    self.assertIn('zephyr> ', output)
+                    self.assertIn(prompt.decode('ascii'), output)
                     if mode == 'raw':
                         import select
                         self.assertFalse(select.select([tls], [], [], .2)[0], 'unexpected data before user input')

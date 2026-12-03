@@ -101,6 +101,7 @@
 !/esp-idf/CMakeLists.txt
 !/esp-idf/PrepareMicroLink.cmake
 !/esp-idf/README.md
+!/esp-idf/SIMULATION.md
 !/esp-idf/sdkconfig.defaults
 !/esp-idf/fetch-client.sh
 !/esp-idf/provision-board.py

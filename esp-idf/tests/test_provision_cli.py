@@ -38,7 +38,7 @@ class TestProvision(unittest.TestCase):
                 mod.tail_frame(url,peer,'fixture-only')
 
     def test_serial_fragments_and_coalesced_readiness(self):
-        port = FixturePort([b'zephyr> PROVISION RE', b'ADY\r\n',
+        port = FixturePort([b'esp-idf> PROVISION RE', b'ADY\r\n',
                             b'PROVISION accepted\r\nBOARD TLS ready 192.0.2.1:2323\r\n'])
         pending = mod.exchange(port,b'provision',b'PROVISION',b'\x00\x01')
         self.assertEqual(mod.wait_for(port,rb'BOARD TLS ready ([0-9.]+):2323',1,pending),'192.0.2.1')

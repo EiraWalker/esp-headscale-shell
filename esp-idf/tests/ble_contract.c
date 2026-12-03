@@ -156,13 +156,14 @@ int main(void)
     assert(write_value(&chr[0], first+sizeof(first)-2, 1) == 0);
     assert(write_value(&chr[0], second, sizeof(second)-1) == 0);
     fake_run_editor(true);
-    const char expected[] = "zephyr> board ping transport-fixture\r\nPONG transport-fixture\r\nzephyr> ";
+    const char expected[] = "esp-idf> board ping transport-fixture\r\nPONG transport-fixture\r\nesp-idf> ";
     assert(fake_output_len == sizeof(expected)-1 && memcmp(fake_output, expected, fake_output_len) == 0);
     assert(fake_passkeys == 1 && fake_disconnects == 3 && ble_console_radio_idle());
 
     open_stream(chr);
     fake_run_editor(false);
-    assert(fake_output_len == 8 && memcmp(fake_output, "zephyr> ", 8) == 0);
+    const char prompt[] = "esp-idf> ";
+    assert(fake_output_len == sizeof(prompt)-1 && memcmp(fake_output, prompt, fake_output_len) == 0);
     assert(fake_passkeys == 2 && fake_disconnects == 4 && ble_console_radio_idle());
     puts("BLE contract: radio lease, SC/MITM, fresh USB passkey, CCC/START, bounded exact stream, timeout/rearm");
 }

@@ -122,7 +122,7 @@ static void network_task(void *unused)
          * an unset RTC. Absent time leaves the overlay fail-closed. */
         if (sta && tail_configured && !client && time(NULL) >= 1700000000 && client_ticks++ % 20 == 0) {
             const microlink_config_t config = {
-                .auth_key = tail_storage.auth_key, .device_name = "esp32s3-shell",
+                .auth_key = tail_storage.auth_key, .device_name = CONFIG_BOARD_TAILNET_NAME,
                 .ctrl_host = tail_storage.login_server, .enable_derp = true,
                 .enable_stun = true, .enable_disco = true, .derp_tls_verify = true,
                 .max_peers = 8, .netcheck_override_enabled = true, .netcheck_override_threshold_ms = 10,

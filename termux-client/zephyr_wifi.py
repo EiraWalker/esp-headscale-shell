@@ -18,9 +18,11 @@ import warnings
 IDENTITY = "zephyr-shell"  # Public TLS key selector, not a username/password.
 CIPHER = "PSK-AES128-GCM-SHA256"
 PROMPT = b"zephyr> "
+PROMPTS = (PROMPT, b"esp-idf> ")
 DEFAULT_PORT = 2323
 TERMINAL_ACK = b"ZEPHYR TERMINAL 1\r\n"
-LEGACY_REPLY = b"Command not available over TLS; type help\r\n" + PROMPT
+LEGACY_REPLIES = tuple(b"Command not available over TLS; type help\r\n" + prompt for prompt in PROMPTS)
+LEGACY_REPLY = LEGACY_REPLIES[0]
 LEGACY_NOTICE = "Board firmware does not support the native TLS terminal; update it, or use --mode legacy / --command for line mode."
 KEY_FILE_MAGIC = b"zephyr-psk-aesgcm-v1\0"
 PBKDF2_ITERATIONS = 600_000
@@ -131,27 +133,37 @@ def tls_context(psk, identity=IDENTITY):
     return ctx
 
 
-def read_prompt(tls, *, display_prompt=True):
+def match_prompt(data, expected_prompt=None):
+    """Find a supported prompt at a line boundary at the end of the response."""
+    prompts = PROMPTS if expected_prompt is None else (expected_prompt,)
+    return next((prompt for prompt in prompts if data == prompt or data.endswith(b"\n" + prompt)), None)
+
+
+def _read_prompt(tls, *, display_prompt, expected_prompt=None):
     pending = b""
-    keep = len(PROMPT) + 1
+    keep = max(map(len, PROMPTS)) + 1
     while chunk := tls.recv(4096):
         combined = pending + chunk
-        complete = combined == PROMPT or combined.endswith(b"\n" + PROMPT)
+        prompt = match_prompt(combined, expected_prompt)
         if display_prompt:
             output = chunk
-        elif complete:
+        elif prompt:
             # Readline must render the prompt itself to know the command's starting column.
-            output = combined[:-len(PROMPT)]
+            output = combined[:-len(prompt)]
         else:
             output = combined[:-keep]
         if output:
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
-        if complete:
-            return
+        if prompt:
+            return prompt
         # Keep the preceding byte to distinguish the prompt from a result suffix.
         pending = combined[-keep:]
-    raise ValueError("connection closed before the Zephyr prompt")
+    raise ValueError("connection closed before the board prompt")
+
+
+def read_prompt(tls, *, display_prompt=True, expected_prompt=None):
+    _read_prompt(tls, display_prompt=display_prompt, expected_prompt=expected_prompt)
 
 
 def connect(args):
@@ -178,10 +190,10 @@ def connect(args):
         raise
 
 
-def interactive_commands():
+def interactive_commands(prompt=PROMPT):
     while True:
         try:
-            yield input(PROMPT.decode('ascii'))
+            yield input(prompt.decode('ascii'))
         except EOFError:
             return
 
@@ -194,9 +206,9 @@ def negotiate_terminal(tls):
         reply += chunk
         if reply.startswith(TERMINAL_ACK):
             return reply[len(TERMINAL_ACK):]
-        if reply == LEGACY_REPLY:
+        if reply in LEGACY_REPLIES:
             return None
-        if not (TERMINAL_ACK.startswith(reply) or LEGACY_REPLY.startswith(reply)):
+        if not (TERMINAL_ACK.startswith(reply) or any(legacy.startswith(reply) for legacy in LEGACY_REPLIES)):
             raise ValueError("unexpected Zephyr terminal negotiation response")
     raise ConnectionError("board closed during terminal negotiation")
 
@@ -353,7 +365,8 @@ def session(args, psk):
             if raw:
                 posix_terminal(tls, b"")
                 return
-            read_prompt(tls, display_prompt=not interactive)
+            # Only detect the dialect at startup; the other prompt may be command output.
+            prompt = _read_prompt(tls, display_prompt=not interactive)
             if interactive:
                 if mode == 'zephyr':
                     initial = negotiate_terminal(tls)
@@ -368,7 +381,7 @@ def session(args, psk):
                 readline.parse_and_bind(r'"\C-h": backward-delete-char')
                 readline.parse_and_bind(r'"\C-?": backward-delete-char')
                 print("[TLS 1.2 PSK shell; Ctrl-D or Ctrl-C exits]", file=sys.stderr)
-                commands = interactive_commands()
+                commands = interactive_commands(prompt)
             elif args.command is None:
                 commands = (line.rstrip("\r\n") for line in sys.stdin)
             else:
@@ -378,7 +391,7 @@ def session(args, psk):
                 if len(data) > 191 or any(c < 32 or c == 127 for c in data):
                     raise ValueError("each command must be one text line, at most 191 UTF-8 bytes, without control bytes")
                 tls.sendall(data + b"\n")
-                read_prompt(tls, display_prompt=not interactive)
+                read_prompt(tls, display_prompt=not interactive, expected_prompt=prompt)
 
 
 def main(argv=None):

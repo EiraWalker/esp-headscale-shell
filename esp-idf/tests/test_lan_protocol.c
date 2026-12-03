@@ -62,34 +62,34 @@ int main(void)
     board_console_init(&protocol.console, collect, &fixture, 0, &shared, NULL, NULL);
 
     assert(board_console_prompt(&protocol.console));
-    expect(&fixture, "zephyr> ");
+    expect(&fixture, "esp-idf> ");
 
     FEED(":terminal-v1\r\nboard provision\nclear\n:winsize\n");
-    expect(&fixture, "Command not available over TLS; type help\r\nzephyr> "
-                     "Command not available over TLS; type help\r\nzephyr> "
-                     "Command not available over TLS; type help\r\nzephyr> "
-                     "Command not available over TLS; type help\r\nzephyr> ");
+    expect(&fixture, "Command not available over TLS; type help\r\nesp-idf> "
+                     "Command not available over TLS; type help\r\nesp-idf> "
+                     "Command not available over TLS; type help\r\nesp-idf> "
+                     "Command not available over TLS; type help\r\nesp-idf> ");
     FEED("\nboard pi\r");
-    expect(&fixture, "zephyr> ");
+    expect(&fixture, "esp-idf> ");
     FEED("ng legacy\r\nboard ping bad\x00\nboard ping recovery\n");
-    expect(&fixture, "PONG legacy\r\nzephyr> Invalid or oversized command\r\nzephyr> "
-                     "PONG recovery\r\nzephyr> ");
+    expect(&fixture, "PONG legacy\r\nesp-idf> Invalid or oversized command\r\nesp-idf> "
+                     "PONG recovery\r\nesp-idf> ");
 
     uint8_t too_long[192];
     memset(too_long, 'a', sizeof(too_long));
     assert(lan_protocol_feed(&protocol, too_long, sizeof(too_long), flush, &fixture));
     FEED("\n");
-    expect(&fixture, "Invalid or oversized command\r\nzephyr> ");
+    expect(&fixture, "Invalid or oversized command\r\nesp-idf> ");
 
     FEED(":terminal-");
     expect(&fixture, "");
     FEED("v1\nboard ping prefetched\n");
-    expect(&fixture, "ZEPHYR TERMINAL 1\r\n\r\nzephyr> board ping prefetched\r\n"
-                     "PONG prefetched\r\nzephyr> ");
+    expect(&fixture, "ZEPHYR TERMINAL 1\r\n\r\nesp-idf> board ping prefetched\r\n"
+                     "PONG prefetched\r\nesp-idf> ");
     FEED("board pi");
     expect(&fixture, "board pi");
     FEED("ng raw\x1d\n");
-    expect(&fixture, "ng raw\r\nPONG raw\r\nzephyr> ");
+    expect(&fixture, "ng raw\r\nPONG raw\r\nesp-idf> ");
 
     /* No LAN mode gets physical provisioning or BLE arm hooks. */
     FEED("board provision\nboard ble\n");

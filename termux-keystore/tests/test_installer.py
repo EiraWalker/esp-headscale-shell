@@ -294,14 +294,15 @@ wifi = launcher['zephyr_wifi']
 launcher['live_interface'] = lambda interface, host: (interface, '192.0.2.1/24')
 launcher['keytool'] = lambda operation, sealed: bytes(32)
 sent = []
+prompts = iter([b'esp-', b'idf> ', b'zephyr> ', b'\r\nesp-idf> '])
 tls = SimpleNamespace(version=lambda: 'TLSv1.2', cipher=lambda: (wifi.CIPHER,), sendall=sent.append,
-                      recv=lambda size: wifi.LEGACY_REPLY)
+                      recv=lambda size: next(prompts))
 wifi.connect = lambda args: nullcontext(None)
 wifi.tls_context = lambda psk, identity: SimpleNamespace(wrap_socket=lambda sock: nullcontext(tls))
-wifi.read_prompt = lambda tls, display_prompt: None
-wifi.interactive_commands = lambda: ['board ping mixed']
-with patch.object(sys.stdin, 'isatty', return_value=True), patch.object(sys.stdout, 'isatty', return_value=True):
+with (patch.object(sys.stdin, 'isatty', return_value=True), patch.object(sys.stdout, 'isatty', return_value=True),
+      patch('builtins.input', side_effect=['board ping mixed', EOFError]) as inputs):
     assert main() == 0, sent
+    assert [call.args for call in inputs.call_args_list] == [('esp-idf> ',), ('esp-idf> ',)]
 assert sent == [b'board ping mixed\n'], sent
 '''
         result = subprocess.run([sys.executable, '-B', '-c', script, str(self.launcher)],

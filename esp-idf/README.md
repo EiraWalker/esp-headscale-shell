@@ -20,7 +20,7 @@ The ESP-IDF build uses `PrepareMicroLink.cmake` to adapt the pinned upstream sou
 
 | Surface | Contract |
 | --- | --- |
-| Native USB Serial/JTAG | `zephyr> ` prompt retained for installed clients; board-native editing and the existing board commands. No network enrollment is needed for USB. |
+| Native USB Serial/JTAG | `esp-idf> ` prompt, board-native editing, and the existing board commands. No network enrollment is needed for USB. The same native prompt is used over Wi-Fi, BLE and Tailnet Telnet. The transparent Blue Pill MSH prompt is unchanged. |
 | Wi-Fi / existing shell | `xiangyu804` 2.4 GHz, DHCP, RAM-only provisioning; independent 32-byte LAN PSK. Keep the legacy and native negotiated TLS shell on TCP 2323, bound to STA IPv4. |
 | Direct Tailnet node | MicroLink connects from the board to the configured HTTPS Headscale controller; the board owns its VPN IPv4 and stores node identity in NVS. No proxy, subnet advertisement, Funnel, ESPHome telemetry, or config-web-server. |
 | Overlay services | Telnet TCP 23 and read-only HTTP TCP 80 (`/`, `/healthz`), only on the authenticated overlay. Do not assume this third-party WireGuard client implements the full Tailscale per-port filter: require the provisioned allowed peer and the overlay ingress boundary locally. |
@@ -51,6 +51,8 @@ python esp-idf/provision-board.py --port COM_PORT msh --address DX32_BLE_MAC --a
 This command's arm acknowledgment is not a BLE connection or a working MSH prompt. After connection to TCP 2324, use a raw TCP client, not Telnet; send Enter if an already-running MSH has not emitted a prompt. The host scan did not find the expected default DX32-PM1AT advertisement, so its configured (possibly renamed) address/type and real radio link remain unverified.
 
 ### Simulator / host checks
+
+See the [simulation runbook](SIMULATION.md) for tool setup, isolated Headscale tests, and the interactive site simulator.
 
 Run `bash tests/run_host_acceptance.sh` from `esp-idf/` with a host C compiler and Python 3. For the actual image's USB boot, virtual WPA/DHCP and LAN TLS-PSK wire checks, use Espressif `esp-emu` v1.3.0 and Python 3.13+ with TLS-PSK support:
 

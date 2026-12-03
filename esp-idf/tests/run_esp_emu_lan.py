@@ -67,7 +67,7 @@ def main():
                                                     stdout=log, stderr=subprocess.STDOUT) as emu:
         try:
             assert emu.stdin is not None
-            wait_marker(emu, serial, b'zephyr> ')
+            wait_marker(emu, serial, b'esp-idf> ')
             emu.stdin.write(b'board provision\n')
             emu.stdin.flush()
             wait_marker(emu, serial, b'PROVISION READY')

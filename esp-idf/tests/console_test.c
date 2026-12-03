@@ -56,9 +56,9 @@ static void test_prompt_echo_and_enter(void)
     stream(&console, "board ping ");
     stream(&console, "pc\r");
     stream(&console, "\nboard ping usb\nboard ping raw\r");
-    expect(&cap, "zephyr> board ping pc\r\nPONG pc\r\nzephyr> "
-                 "board ping usb\r\nPONG usb\r\nzephyr> "
-                 "board ping raw\r\nPONG raw\r\nzephyr> ");
+    expect(&cap, "esp-idf> board ping pc\r\nPONG pc\r\nesp-idf> "
+                 "board ping usb\r\nPONG usb\r\nesp-idf> "
+                 "board ping raw\r\nPONG raw\r\nesp-idf> ");
 }
 
 static void legacy(board_console_t *console, const char *line)
@@ -178,7 +178,7 @@ static void test_history_and_drafts_are_per_stream(void)
     board_console_init(&first, collect, &a, 0, NULL, NULL, NULL);
     a = (struct capture){0};
     stream(&first, "\x1b[A\n");
-    expect(&a, "\r\nzephyr> ");
+    expect(&a, "\r\nesp-idf> ");
 }
 
 struct raw_capture {
@@ -279,9 +279,9 @@ static void test_usb_only_hooks_and_no_echo_on_both_raw_frames(void)
     CHECK(strcmp(raw.provision, "WIFI-fixture") == 0);
     CHECK(strcmp(raw.tailnet, "TS-fixture\b\x1b[3~") == 0);
     CHECK(!strstr(usb_cap.data, "WIFI-fixture") && !strstr(usb_cap.data, "TS-fixture"));
-    CHECK(strstr(usb_cap.data, "PROVISION READY\r\nACCEPTED\r\nzephyr> "));
-    CHECK(strstr(usb_cap.data, "TAILNET READY\r\nABORTED\r\nzephyr> "));
-    CHECK(strstr(usb_cap.data, "BLE arming\r\nzephyr> "));
+    CHECK(strstr(usb_cap.data, "PROVISION READY\r\nACCEPTED\r\nesp-idf> "));
+    CHECK(strstr(usb_cap.data, "TAILNET READY\r\nABORTED\r\nesp-idf> "));
+    CHECK(strstr(usb_cap.data, "BLE arming\r\nesp-idf> "));
     stream(&usb, "board ble\nretval\n");
     CHECK(strstr(usb_cap.data, "retval\r\n-16\r\n"));
     usb_cap = (struct capture){0};
@@ -289,7 +289,7 @@ static void test_usb_only_hooks_and_no_echo_on_both_raw_frames(void)
     stream(&usb, "SECRET-SUFFIX\r");
     stream(&usb, "\nboard ping after\nhistory\n");
     CHECK(!strstr(usb_cap.data, "SECRET-SUFFIX"));
-    CHECK(strstr(usb_cap.data, "REJECTED\r\nzephyr> board ping after\r\nPONG after\r\n"));
+    CHECK(strstr(usb_cap.data, "REJECTED\r\nesp-idf> board ping after\r\nPONG after\r\n"));
     usb_cap = (struct capture){0};
     lan_cap = (struct capture){0};
     stream(&lan, "board msh\n");
@@ -301,7 +301,7 @@ static void test_usb_only_hooks_and_no_echo_on_both_raw_frames(void)
     stream(&usb, "board msh\n02:00:00:00:");
     stream(&usb, "00:01 mode-fixture\r\nhistory\n");
     CHECK(raw.msh_count == 1 && strcmp(raw.msh, "02:00:00:00:00:01 mode-fixture") == 0);
-    CHECK(strstr(usb_cap.data, "MSH READY\r\nACCEPTED\r\nzephyr> history\r\n"));
+    CHECK(strstr(usb_cap.data, "MSH READY\r\nACCEPTED\r\nesp-idf> history\r\n"));
     CHECK(!strstr(usb_cap.data, "mode-fixture"));
 }
 
@@ -338,7 +338,7 @@ static void test_bounds_and_recovery(void)
     line[256] = '\n';
     CHECK(board_console_feed(&console, (const uint8_t *)line, 257));
     stream(&console, "board ping final\n");
-    CHECK(strstr(cap.data, "Invalid or oversized command\r\nzephyr> board ping final\r\nPONG final\r\n"));
+    CHECK(strstr(cap.data, "Invalid or oversized command\r\nesp-idf> board ping final\r\nPONG final\r\n"));
     cap = (struct capture){0};
     line[256] = '\b';
     line[257] = '\n';
@@ -357,9 +357,9 @@ static void test_retval_is_interactive_and_per_session(void)
     board_console_init(&first, collect, &a, 0, NULL, NULL, NULL);
     board_console_init(&second, collect, &b, 0, NULL, NULL, NULL);
     stream(&first, "board tailnet\nretval\nretval\n");
-    CHECK(strstr(a.data, "retval\r\n-1\r\nzephyr> retval\r\n0\r\n"));
+    CHECK(strstr(a.data, "retval\r\n-1\r\nesp-idf> retval\r\n0\r\n"));
     stream(&second, "retval\n");
-    expect(&b, "retval\r\n0\r\nzephyr> ");
+    expect(&b, "retval\r\n0\r\nesp-idf> ");
     b = (struct capture){0};
     legacy(&second, "retval");
     expect(&b, "Command not available over TLS; type help\r\n");
@@ -376,21 +376,21 @@ static void test_write_failure_stops_session_until_reset(void)
     CHECK(cap.used == 0);
     board_console_init(&console, collect, &cap, 0, NULL, NULL, NULL);
     stream(&console, "board ping recovered\n");
-    expect(&cap, "board ping recovered\r\nPONG recovered\r\nzephyr> ");
+    expect(&cap, "board ping recovered\r\nPONG recovered\r\nesp-idf> ");
 }
 
 static void test_editor_moves_cursor_across_wrap_boundary(void)
 {
     struct capture cap = {0};
     board_console_t console;
-    const char *padding = "aaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaaa";
+    const char *padding = "aaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaaaaaaa";
     board_console_init(&console, collect, &cap, 0, NULL, NULL, NULL);
     CHECK(board_console_prompt(&console));
     stream(&console, "board echo ");
     stream(&console, padding);
     stream(&console, "XYZ\x1b[D\x1b[D\x1b[DQ\n");
     CHECK(strstr(cap.data, "X\r\nYZ\x1b[1D\x1b[1D\x1b[1A\x1b[80GQ\r\nXYZ"));
-    CHECK(strstr(cap.data, "aaaaaaaaQXYZ\r\nzephyr> "));
+    CHECK(strstr(cap.data, "aaaaaaaaQXYZ\r\nesp-idf> "));
 }
 
 static void resize_time(void *ctx, board_console_status_t *status)
@@ -404,7 +404,7 @@ static void test_vt100_resize_is_bounded_and_per_terminal(void)
     board_console_t narrow, independent;
     uint64_t now = 100;
     const board_console_hooks_t hooks = {.read_status = resize_time};
-    static const char query[] = "resize\r\n\x1b" "7\x1b[250B\x1b[250C\x1b[6n\x1b" "8zephyr> ";
+    static const char query[] = "resize\r\n\x1b" "7\x1b[250B\x1b[250C\x1b[6n\x1b" "8esp-idf> ";
     static const char line[] = "01234567890123456789012345";
     board_console_init(&narrow, collect, &a, 0, NULL, &hooks, &now);
     board_console_init(&independent, collect, &b, 0, NULL, &hooks, &now);
@@ -416,13 +416,13 @@ static void test_vt100_resize_is_bounded_and_per_terminal(void)
     expect(&a, query); /* No CPR bytes echoed, no prompt displacement. */
     a = (struct capture){0};
     stream(&narrow, line);
-    expect(&a, "012345678901234567890123\r\n45");
+    expect(&a, "01234567890123456789012\r\n345");
     stream(&independent, "\x1b[24;32R");
     stream(&independent, line);
     expect(&b, line); /* Unrequested CPR cannot change another console. */
 
     stream(&narrow, "\x03resize default\n");
-    CHECK(strstr(a.data, "resize default\r\n\x1b[?3lzephyr> "));
+    CHECK(strstr(a.data, "resize default\r\n\x1b[?3lesp-idf> "));
     a = (struct capture){0};
     stream(&narrow, "resize\n");
     now += 1001;

@@ -18,13 +18,13 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / 'shell-private'
-PROMPT = b'zephyr> '
 DEFAULT_PORT = 2323
 
 # Share the protocol and relay without adding a file to the Termux bundle.
 _wifi_spec = importlib.util.spec_from_file_location('zephyr_wifi', ROOT / 'termux-client' / 'zephyr_wifi.py')
 wifi = importlib.util.module_from_spec(_wifi_spec)
 _wifi_spec.loader.exec_module(wifi)
+PROMPT = wifi.PROMPT
 
 
 def read_credentials():
@@ -92,16 +92,21 @@ def provision(port):
     print(f'Zephyr LAN: {host}:2323')
 
 
-def read_prompt(conn):
+def _read_prompt(conn, expected_prompt=None):
     received = bytearray()
-    while received != PROMPT and not received.endswith(b'\n' + PROMPT):
+    while not (prompt := wifi.match_prompt(received, expected_prompt)):
         data = conn.recv(8192)
         if not data:
             raise ConnectionError('Board closed the TLS session.')
         received.extend(data)
         if len(received) > 32768:
             raise ValueError('Board response exceeds the client limit.')
-    return bytes(received[:-len(PROMPT)]).decode('utf-8', errors='replace')
+    output = received[:-len(prompt)].decode('utf-8', errors='replace')
+    return output, prompt
+
+
+def read_prompt(conn, *, expected_prompt=None):
+    return _read_prompt(conn, expected_prompt)[0]
 
 
 def connect_board(host, local_interface=None, *, port=DEFAULT_PORT):
@@ -253,12 +258,12 @@ def lan(host, commands, wrong_key=False, local_interface=None, *, port=DEFAULT_P
         if raw:
             console.run(conn, b'')
             return
-        read_prompt(conn)
+        _, prompt = _read_prompt(conn)
         if wrong_key:
             raise RuntimeError('Server unexpectedly accepted an incorrect key.')
         if commands is not None:
             for command in commands:
-                run(conn, command)
+                run(conn, command, expected_prompt=prompt)
             return
         if console is not None and mode == 'zephyr':
             initial = wifi.negotiate_terminal(conn)
@@ -269,20 +274,20 @@ def lan(host, commands, wrong_key=False, local_interface=None, *, port=DEFAULT_P
         print(f'{conn.version()} / {conn.cipher()[0]} — :quit to exit')
         while True:
             try:
-                command = input('zephyr> ')
+                command = input(prompt.decode('ascii'))
             except (KeyboardInterrupt, EOFError):
                 break
             if command == ':quit':
                 break
-            run(conn, command)
+            run(conn, command, expected_prompt=prompt)
 
 
-def run(conn, command):
+def run(conn, command, *, expected_prompt=PROMPT):
     data = command.encode('utf-8')
     if len(data) > 191 or any(c < 32 or c == 127 for c in data):
         raise ValueError('One command per line, no control bytes, maximum 191 UTF-8 bytes.')
     conn.sendall(data + b'\n')
-    print(read_prompt(conn), end='', flush=True)
+    print(read_prompt(conn, expected_prompt=expected_prompt), end='', flush=True)
 
 
 def main():

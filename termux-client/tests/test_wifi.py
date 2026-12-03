@@ -52,12 +52,15 @@ class WiFiTest(unittest.TestCase):
         self.assertIn(b"key file authentication failed", tampered.stderr)
 
     def test_tls_identity_cipher_and_shell_round_trip(self):
-        self.check_line_mode('--command', 'board ping test-token', '--command', 'board status')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.check_line_mode('--command', 'board ping test-token', '--command', 'board status', prompt=prompt)
 
     def test_pipe_uses_existing_line_protocol_without_terminal_probe(self):
         self.check_line_mode(input=b'board ping test-token\r\nboard status\n')
 
-    def check_line_mode(self, *args, input=None):
+    def check_line_mode(self, *args, input=None, prompt=b'zephyr> '):
+        other = b'esp-idf> ' if prompt == b'zephyr> ' else b'zephyr> '
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_ciphers(CIPHER)
@@ -79,13 +82,15 @@ class WiFiTest(unittest.TestCase):
                         conn.settimeout(4)
                         with ctx.wrap_socket(conn, server_side=True) as tls:
                             observed.append((tls.version(), tls.cipher()[0]))
-                            tls.sendall(b"banner\r\nze")
-                            tls.sendall(b"phyr> ")
+                            tls.sendall(b"banner\r\n" + prompt[:3])
+                            tls.sendall(prompt[3:])
                             with tls.makefile("rb") as lines:
                                 observed.append(lines.readline())
-                                tls.sendall(b"pong test-token\r\nzephyr> ")
+                                tls.sendall(other)
+                                tls.sendall(b"\r\npong test-token " + prompt)
+                                tls.sendall(b"\r\n" + prompt)
                                 observed.append(lines.readline())
-                                tls.sendall(b"ready\r\nzephyr> ")
+                                tls.sendall(b"ready\r\n" + prompt)
                 except Exception as exc:
                     failures.append(exc)
 
@@ -99,7 +104,8 @@ class WiFiTest(unittest.TestCase):
         self.assertFalse(failures)
         self.assertEqual(observed, ["zephyr-shell", ("TLSv1.2", CIPHER),
                                     b"board ping test-token\n", b"board status\n"])
-        self.assertIn(b"pong test-token\r\nzephyr> ready", client.stdout)
+        self.assertEqual(client.stdout, b"banner\r\n" + prompt + other + b"\r\npong test-token " + prompt + b"\r\n"
+                         + prompt + b"ready\r\n" + prompt)
 
 
 @unittest.skipUnless(os.name == 'posix', 'needs POSIX launcher imports')
@@ -197,18 +203,22 @@ class TerminalRelayTest(unittest.TestCase):
 @unittest.skipUnless(os.name == 'posix' and getattr(ssl, 'HAS_PSK', False), 'needs POSIX PTY and TLS-PSK')
 class InteractiveWifiTest(unittest.TestCase):
     def test_native_terminal_negotiates_and_forwards_keys_without_local_editing(self):
-        self.exercise_terminal('zephyr')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.exercise_terminal('zephyr', prompt)
 
     def test_backspace_edits_locally_and_preserves_escape_output(self):
-        self.exercise_terminal('legacy')
+        self.exercise_terminal('legacy', b'esp-idf> ')
 
     def test_default_terminal_reports_old_firmware_and_does_not_enter_line_mode(self):
-        self.exercise_terminal('mismatch')
+        for prompt in (b'zephyr> ', b'esp-idf> '):
+            with self.subTest(prompt=prompt):
+                self.exercise_terminal('mismatch', prompt)
 
     def test_opt_in_generic_terminal_has_no_probe_and_exits_when_peer_closes(self):
         self.exercise_terminal('raw')
 
-    def exercise_terminal(self, mode):
+    def exercise_terminal(self, mode, prompt=b'zephyr> '):
         import pty
         import signal
         import termios
@@ -223,7 +233,7 @@ class InteractiveWifiTest(unittest.TestCase):
         wire_chunks = (b'x\x08\x08\x1b[A\x1b[D\x1b[3~\t\xe4\xb8\xad\x03\x1b[20',
                        b'0~pasted\r\x1d\x7f\x08\x1b[20', b'1~\x08\n')
         chunk_received = [threading.Event() for _ in wire_chunks]
-        native_writes = (b'\x1b[32mnative\x1b[0m> \r\nzephyr> \x1b[?2004h\x1b]0;label\x07\x00\xff\x08\x7fUTF-8: \xe4',
+        native_writes = (b'\x1b[32mnative\x1b[0m> \r\n' + prompt + b'\x1b[?2004h\x1b]0;label\x07\x00\xff\x08\x7fUTF-8: \xe4',
                          b'\xb8\xad\nend\r')
         with (socket.create_server(('127.0.0.1', 0)) as listener,
               tempfile.TemporaryFile() as stderr):
@@ -255,8 +265,8 @@ class InteractiveWifiTest(unittest.TestCase):
                         peer.settimeout(5)
                         with ctx.wrap_socket(peer, server_side=True) as tls:
                             if mode != 'raw':
-                                tls.sendall(b'ze')
-                                tls.sendall(b'phyr> ')
+                                tls.sendall(prompt[:3])
+                                tls.sendall(prompt[3:])
                             with tls.makefile('rb') as stream:
                                 if mode in ('zephyr', 'mismatch'):
                                     received.append(stream.readline())
@@ -268,10 +278,11 @@ class InteractiveWifiTest(unittest.TestCase):
                                         received.append(stream.read(len(expected)))
                                         event.set()
                                 elif mode == 'mismatch':
-                                    tls.sendall(b'Command not available over TLS; type help\r\nzephyr> ')
+                                    tls.sendall(b'Command not available over TLS; type help\r\n' + prompt[:3])
+                                    tls.sendall(prompt[3:])
                                 elif mode == 'legacy':
                                     received.append(stream.readline())
-                                    tls.sendall(b'\x1b[32mready\x1b[0m\r\nzephyr> ')
+                                    tls.sendall(b'\x1b[32mready\x1b[0m\r\n' + prompt)
                                 else:
                                     tls.sendall(native_writes[0])
                                     tls.sendall(native_writes[1])
@@ -318,9 +329,9 @@ class InteractiveWifiTest(unittest.TestCase):
                             os.write(fd, chunk)
                             self.assertTrue(event.wait(4), f'board did not receive {chunk!r}')
                 elif mode == 'legacy':
-                    until(b'zephyr> ')
+                    until(prompt)
                     os.write(fd, b'board statuX\x08sQ\x7f\n')
-                    until(b'\x1b[32mready\x1b[0m')
+                    self.assertIn(b'\x1b[32mready\x1b[0m', until(prompt))
                     os.write(fd, b'\x04')
                 worker.join(6)
                 self.assertFalse(worker.is_alive())
