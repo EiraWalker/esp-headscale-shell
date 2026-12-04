@@ -268,7 +268,7 @@ static void test_usb_only_hooks_and_no_echo_on_both_raw_frames(void)
     legacy(&lan, "board tailnet");
     legacy(&usb, "board tailnet");
     CHECK(raw.provision_count == 0 && raw.tailnet_count == 0 && raw.arm_count == 0);
-    CHECK(strstr(lan_cap.data, "Tailnet provisioning requires USB\r\n"));
+    CHECK(strstr(lan_cap.data, "Command requires USB or authorized Tailnet Shell\r\n"));
     CHECK(strstr(lan_cap.data, "Command not available over TLS; type help\r\n"));
     CHECK(!strstr(lan_cap.data, "TERMINAL 1") && !strstr(lan_cap.data, "READY"));
     usb_cap = (struct capture){0};
@@ -297,7 +297,7 @@ static void test_usb_only_hooks_and_no_echo_on_both_raw_frames(void)
     legacy(&lan, "board msh");
     legacy(&usb, "board msh");
     CHECK(raw.msh_count == 0);
-    CHECK(strstr(lan_cap.data, "MSH selection requires USB\r\n"));
+    CHECK(strstr(lan_cap.data, "Command requires USB or authorized Tailnet Shell\r\n"));
     CHECK(strstr(lan_cap.data, "Command not available over TLS; type help\r\n"));
     stream(&usb, "board msh\n02:00:00:00:");
     stream(&usb, "00:01 mode-fixture\r\nhistory\n");
@@ -484,7 +484,7 @@ static void test_network_management_usb_dispatch_and_hidden_input(void)
     board_console_init(&remote, collect, &other, 0, NULL, &hooks, &f);
     stream(&remote, "wifi connect \"Access Point\"\nheadscale authkey\nheadscale down\n");
     legacy(&remote, "headscale up");
-    CHECK(f.count == 0 && strstr(other.data, "requires physical USB"));
+    CHECK(f.count == 0 && strstr(other.data, "requires USB or authorized Tailnet Shell"));
     CHECK(!strstr(other.data, "(hidden"));
 
     stream(&usb, "wifi connect \"Access Point\"\r");
@@ -520,8 +520,47 @@ static void test_network_management_usb_dispatch_and_hidden_input(void)
     CHECK(!strstr(cap.data, "private-password") && !strstr(cap.data, "fixture-"));
 }
 
+static void test_authorized_tailnet_has_usb_command_permissions(void)
+{
+    struct capture local = {0}, remote = {0};
+    struct net_fixture usb_calls = {0}, tail_calls = {0};
+    board_console_t usb, tail;
+    const board_console_hooks_t hooks = {.network_command = record_net, .read_status = net_clock};
+    const char *input = "help\nwifi help\nheadscale help\nboard --help\n"
+        "wifi scan\nwifi connect AP\nprivate-tail-password\nwifi disconnect\nwifi reconnect\nwifi status\n"
+        "headscale login-server https://controller.test\nheadscale authkey\nprivate-tail-key\nheadscale up\n"
+        "headscale down\nheadscale status\nheadscale peers\nheadscale reconnect\nhistory\n";
+    board_console_init(&usb, collect, &local, BOARD_CONSOLE_PHYSICAL_USB, NULL, &hooks, &usb_calls);
+    board_console_init(&tail, collect, &remote, BOARD_CONSOLE_AUTHORIZED_TAILNET, NULL, &hooks, &tail_calls);
+    stream(&usb, input);
+    stream(&tail, input);
+    CHECK(usb_calls.count == 12 && tail_calls.count == usb_calls.count);
+    for (size_t i = 0; i < usb_calls.count; ++i) {
+        CHECK(tail_calls.requests[i].command == usb_calls.requests[i].command);
+        CHECK(strcmp(tail_calls.requests[i].ssid, usb_calls.requests[i].ssid) == 0);
+        CHECK(strcmp(tail_calls.requests[i].value, usb_calls.requests[i].value) == 0);
+    }
+    CHECK(strcmp(local.data, remote.data) == 0);
+    CHECK(!strstr(remote.data, "private-tail-"));
+
+    static const board_console_hooks_t framed = {
+        .provision_begin = provision_begin, .provision_input = provision_input,
+        .tailnet_begin = tailnet_begin, .tailnet_input = tailnet_input,
+        .msh_begin = msh_begin, .msh_input = msh_input, .ble_arm_result = arm,
+    };
+    struct raw_capture raw = {0};
+    remote = (struct capture){0};
+    board_console_init(&tail, collect, &remote, BOARD_CONSOLE_AUTHORIZED_TAILNET, NULL, &framed, &raw);
+    stream(&tail, "board provision\nfixture-wifi\nboard tailnet\nfixture-tail\nboard msh\nfixture-msh\nboard ble\n");
+    CHECK(raw.provision_count == 1 && raw.tailnet_count == 1 && raw.msh_count == 1 && raw.arm_count == 1);
+    CHECK(!strstr(remote.data, "fixture-"));
+    legacy(&tail, "board tailnet");
+    CHECK(raw.tailnet_count == 1);
+}
+
 int main(void)
 {
+    test_authorized_tailnet_has_usb_command_permissions();
     test_network_management_is_discoverable_on_usb();
     test_network_management_usb_dispatch_and_hidden_input();
     test_prompt_echo_and_enter();

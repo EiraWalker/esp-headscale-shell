@@ -13,6 +13,7 @@
 #define BOARD_CONSOLE_VALUE_SIZE 96
 #define BOARD_CONSOLE_HISTORY_SIZE 512
 #define BOARD_CONSOLE_PHYSICAL_USB 1U
+#define BOARD_CONSOLE_AUTHORIZED_TAILNET 2U
 
 typedef struct board_console board_console_t;
 
@@ -42,7 +43,7 @@ typedef struct {
     void (*read_status)(void *ctx, board_console_status_t *status);
     /* Complete BOARD version line with no newline, e.g. BOARD esp32s3 ESP-IDF v5.x. */
     const char *(*version)(void *ctx);
-    /* Physical USB only. Begin writes its READY/error reply and returns true
+    /* Admin console only. Begin writes its READY/error reply and returns true
      * to capture input without echo or history. Input returns true for the
      * terminating CR, LF or Ctrl+C. On earlier rejection, return true and
      * the core discards to that boundary before painting the prompt. CRLF
@@ -95,8 +96,9 @@ struct board_console {
  */
 void board_console_shared_init(board_console_shared_t *shared, board_console_lock_fn lock,
                                board_console_lock_fn unlock, void *ctx);
-/* Give physical USB BOARD_CONSOLE_PHYSICAL_USB; all network/BLE transports
- * must pass 0 regardless of authentication. Hooks and shared outlive the console.
+/* Mark physical USB or a Tailnet Shell connection already admitted by the
+ * WireGuard listener. LAN TLS, BLE and legacy framing remain restricted.
+ * Hooks and shared outlive the console.
  */
 void board_console_init(board_console_t *console, board_console_write_fn write, void *write_ctx,
                         unsigned flags, board_console_shared_t *shared,
@@ -104,7 +106,7 @@ void board_console_init(board_console_t *console, board_console_write_fn write, 
 /* Print just the prompt; TLS handles its ACK and initial CRLF before this. */
 bool board_console_prompt(board_console_t *console);
 bool board_console_feed(board_console_t *console, const uint8_t *data, size_t len);
-/* Expire a hidden prompt even while the USB line is idle. */
+/* Expire a hidden prompt even while the transport is idle. */
 bool board_console_poll(board_console_t *console);
 /* Execute one restricted legacy line (no CR/LF, NUL, or other control bytes).
  * No echo, history, prompt, or negotiation. Transport owns CR filtering,

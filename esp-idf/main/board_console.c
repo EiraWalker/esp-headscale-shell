@@ -69,34 +69,33 @@ typedef struct {
     const char *name;
     const char *help;
     bool argument;
-    const char *usb_denial;
+    bool admin_only;
 } command_t;
 
 static const command_t commands[] = {
-    {CMD_STATUS, "status", "Show uptime and LAN address", false, NULL},
-    {CMD_PING, "ping", "Echo a token with a PONG prefix", true, NULL},
-    {CMD_SET, "set", "Set volatile text (one quoted argument)", true, NULL},
-    {CMD_GET, "get", "Get volatile text", false, NULL},
-    {CMD_VERSION, "version", "Show board target and firmware release", false, NULL},
-    {CMD_UPTIME, "uptime", "Show milliseconds since boot", false, NULL},
-    {CMD_ECHO, "echo", "Print one text argument (quote spaces)", true, NULL},
-    {CMD_NET, "net", "Show LAN IPv4 and provisioning progress (no credentials)", false, NULL},
-    {CMD_PROVISION, "provision", "Start no-echo Wi-Fi provisioning (USB only)", false,
-     "Provisioning requires USB and an unprovisioned boot"},
-    {CMD_TAILNET, "tailnet", "Start no-echo Tailnet provisioning (USB only)", false,
-     "Tailnet provisioning requires USB"},
-    {CMD_MSH, "msh", "Start no-echo MSH device and mode selection (USB only)", false,
-     "MSH selection requires USB"},
-    {CMD_BLE, "ble", "Arm BLE shell pairing (USB only)", false, "BLE arming requires USB"},
+    {CMD_STATUS, "status", "Show uptime and LAN address", false, false},
+    {CMD_PING, "ping", "Echo a token with a PONG prefix", true, false},
+    {CMD_SET, "set", "Set volatile text (one quoted argument)", true, false},
+    {CMD_GET, "get", "Get volatile text", false, false},
+    {CMD_VERSION, "version", "Show board target and firmware release", false, false},
+    {CMD_UPTIME, "uptime", "Show milliseconds since boot", false, false},
+    {CMD_ECHO, "echo", "Print one text argument (quote spaces)", true, false},
+    {CMD_NET, "net", "Show LAN IPv4 and provisioning progress (no credentials)", false, false},
+    {CMD_PROVISION, "provision", "Start no-echo Wi-Fi provisioning", false, true},
+    {CMD_TAILNET, "tailnet", "Start no-echo Tailnet provisioning", false, true},
+    {CMD_MSH, "msh", "Start no-echo MSH device and mode selection", false, true},
+    {CMD_BLE, "ble", "Arm BLE shell pairing", false, true},
 };
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
 
 static const char invalid[] = "Invalid or oversized command";
 static const char unavailable[] = "Command not available over TLS; type help";
 
-static bool is_usb(const board_console_t *console)
+static const char admin_required[] = "Command requires USB or authorized Tailnet Shell";
+
+static bool is_admin(const board_console_t *console)
 {
-    return (console->flags & BOARD_CONSOLE_PHYSICAL_USB) != 0;
+    return (console->flags & (BOARD_CONSOLE_PHYSICAL_USB | BOARD_CONSOLE_AUTHORIZED_TAILNET)) != 0;
 }
 
 static const command_t *find_command(const char *word, size_t len)
@@ -136,14 +135,14 @@ static bool legacy_allowed(const char *line)
         return !has_extra;
     }
     const command_t *command = find_command(verb, verb_len);
-    return command && !command->usb_denial;
+    return command && !command->admin_only;
 }
 
 static void board_help(board_console_t *console, bool legacy_mode)
 {
     reply(console, "", "ESP32-S3 board commands");
     for (size_t i = 0; i < COMMAND_COUNT; ++i) {
-        if (!commands[i].usb_denial || (!legacy_mode && is_usb(console))) {
+        if (!commands[i].admin_only || (!legacy_mode && is_admin(console))) {
             board_console_write(console, "  ");
             board_console_write(console, commands[i].name);
             reply(console, " - ", commands[i].help);
@@ -459,8 +458,8 @@ static bool network_secret(void *ctx, board_console_t *c, uint8_t byte)
 
 static int network_group(board_console_t *c, size_t argc, char **argv, bool has_control, bool legacy)
 {
-    if (legacy || !is_usb(c)) {
-        reply(c, "", "Network management requires physical USB");
+    if (legacy || !is_admin(c)) {
+        reply(c, "", admin_required);
         return -EPERM;
     }
     const bool wifi = strcmp(argv[0], "wifi") == 0;
@@ -543,7 +542,7 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
     }
     if (argc == 1 && strcmp(argv[0], "help") == 0) {
         if (!legacy_mode) {
-            reply(console, "Commands: ", is_usb(console) ?
+            reply(console, "Commands: ", is_admin(console) ?
                   "board, clear, headscale, help, history, resize, retval, wifi" :
                   "board, clear, help, history, resize, retval");
         }
@@ -585,8 +584,8 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
         reply(console, "", "Unknown board command; type board --help");
         return -ENOEXEC;
     }
-    if (cmd->usb_denial && (legacy_mode || !is_usb(console))) {
-        reply(console, "", cmd->usb_denial);
+    if (cmd->admin_only && (legacy_mode || !is_admin(console))) {
+        reply(console, "", admin_required);
         return -EPERM;
     }
     if (has_control || (argc == 3 && !valid_utf8(argv[2]))) {
@@ -978,7 +977,7 @@ static void complete(board_console_t *console)
     const size_t prefix = console->cursor - start;
     const size_t total = subcommand ? COMMAND_COUNT : sizeof(roots) / sizeof(roots[0]);
     for (size_t i = 0; i < total; ++i) {
-        if (subcommand && commands[i].usb_denial && !is_usb(console)) {
+        if (subcommand && commands[i].admin_only && !is_admin(console)) {
             continue;
         }
         const char *name = subcommand ? commands[i].name : roots[i];

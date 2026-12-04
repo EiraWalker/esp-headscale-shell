@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* A physical console submits requests to the network owner. Zero means queued,
+/* An admin console submits requests to the network owner. Zero means queued,
  * not connected. Replies are synchronous and must not include credentials. */
 enum board_net_command {
     BOARD_NET_WIFI_SCAN, BOARD_NET_WIFI_CONNECT, BOARD_NET_WIFI_DISCONNECT,
