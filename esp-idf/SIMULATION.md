@@ -20,6 +20,57 @@ Put the tools in this layout. All paths in the table are relative to `$HOME/.cac
 
 The SDK's `install.sh esp32s3` uses `IDF_TOOLS_PATH` to select the tools root. The isolated lab needs unprivileged user, network, and mount namespaces, plus `/dev/net/tun`. The separate LAN TLS-PSK wire test needs Python 3.13 or later with `ssl.HAS_PSK`.
 
+## Check the raw GATT tunnel
+
+Run the host suite from the repository root. It does not open a real network or BLE device.
+
+```bash
+bash esp-idf/tests/run_host_acceptance.sh
+```
+
+The GATT fixture drives the production central through scripted NimBLE callbacks. The socket fixture drives the production Tailnet worker through scripted SDK calls. It checks distinct binary streams in both directions, partial I/O, backpressure, timeout, peer denial, and stale-session rejection. The USB control fixture checks completion, profile persistence and reload, scan timeout, and retry behavior against an NVS substitute. It does not test actual flash storage.
+
+To cross-build with the SDK layout above, fetch the pinned public MicroLink source first. Use only the tracked defaults. Do not reuse a site, device, or enrolled simulator configuration.
+
+```bash
+bash esp-idf/fetch-client.sh
+out=$(mktemp -d "$HOME/.cache/gatt-tunnel-check.XXXXXX")
+tools="$HOME/.cache/zephyr-esp-idf"
+export IDF_PATH="$tools/esp-idf" IDF_TOOLS_PATH="$tools/verified-tools"
+export IDF_PYTHON_ENV_PATH="$IDF_TOOLS_PATH/python_env/idf5.5_py3.12_env"
+export PATH="$IDF_PYTHON_ENV_PATH/bin:$IDF_TOOLS_PATH/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin:$PATH"
+export IDF_COMPONENT_MANAGER=0
+unshare -Urn python "$IDF_PATH/tools/idf.py" -C "$PWD/esp-idf" -B "$out/build" \
+  -D "SDKCONFIG=$out/sdkconfig" -D "SDKCONFIG_DEFAULTS=$PWD/esp-idf/sdkconfig.defaults" \
+  -D IDF_TARGET=esp32s3 build > "$out/build.log" 2>&1
+```
+
+If WSL lacks a system C compiler, set `CC` to a working local host compiler wrapper before the build. Keep the SDK, toolchain, and active build in the WSL filesystem. Never copy a private configuration or saved flash into the source checkout.
+
+For a no-egress BLE compatibility check, use the built app ELF and merged flash image with `tests/run_esp_emu_dx32.py --passkey-cases`. Use Espressif emulator v1.3.0 and Bumble `0.0.236`. The test models the legacy DX32 profile and exercises GATT discovery, passkey acceptance and rejection, and the explicit USB-only legacy opt-in. It does not exercise the generic listener over Tailnet or authenticate a BPM1 session.
+
+Run the compatibility check from the checkout root. Set `emu` to the Espressif emulator binary and `bumble_python` to the Python interpreter that has Bumble installed.
+
+```bash
+app="$PWD/esp-idf"
+(cd "$out/build" && python -m esptool --chip esp32s3 merge_bin \
+  -o virtual-flash.bin --fill-flash-size 16MB @flash_args)
+unshare -Urn bash -c 'ip link set dev lo up; exec "$@"' _ \
+  "$bumble_python" -B "$app/tests/run_esp_emu_dx32.py" --passkey-cases \
+  --emu "$emu" --image "$out/build/virtual-flash.bin" \
+  --elf "$out/build/esp32s3_tail_console.elf" --out "$out/hci"
+```
+
+The implementation at `4d3b32cc01a632213fe606a7f595a588f9703b93` passed the host suite and the ESP32-S3 build with ESP-IDF `v5.5.4` and MicroLink `b2521f0eb2082c89e139c2b017247a9820165974`. The application binary was `0x14f480` bytes, with 11% of the app partition free. All four legacy HCI cases passed on the matching image. The SHA-256 digests were:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Application ELF | `fc33e595213e09d7e7e612cad5502d02281ab4f5fce0479b76a2525384648887` |
+| Application binary | `12219ec50fba5eb3cfd9599d940d48220b96e1e1f5ed1e709306fa8207bea3a3` |
+| Merged emulator image | `17540e9953e58e752680f7f26f7a105cbee0c1691a3caa9e6a739f34ecaceb6b` |
+
+The separate acceptance gate requires an ESP32-S3, a compatible BLE peripheral, and the Blue Pill running its native BPM1 Shell. On that setup, use an independent BPM1 TCP client and the actual `Allowed Peer` policy. Check valid and wrong PSKs, Shell I/O, denial from a second overlay node and the STA, and recovery after BLE, TCP, and network loss. Neither the host fixture nor legacy HCI compatibility run satisfies this gate.
+
 ## Run the isolated lab
 
 ```bash

@@ -63,7 +63,35 @@ A successful download or ESP-IDF build is not a network acceptance. The lab must
 
 The LAN client still upgrades with `:terminal-v1`; `Ctrl+]` remains local to the client. The native editor's `resize` command sends a VT100 cursor-position query without blocking the transport; it keeps the 80-column default if no valid response arrives within one second. `resize default` resets the width, and line-only legacy clients are unchanged. No separate `:winsize` command is required or supported.
 
-## Blue Pill DX32-PM1AT bridge
+## Raw BLE GATT tunnel
+
+The ESP32-S3 is a BLE central and a raw TCP server. Set up the Tailnet address and local Allowed Peer first. The listener binds to the current WireGuard interface and Tailnet IPv4 address only. It never binds to the STA/LAN interface. The board does not rely on Headscale ACLs or grants for this check.
+
+Use the **physical USB console** for tunnel control. The `ble` command group has `help` and Tab completion. This is separate from `board ble`, which arms the Android-facing BLE Shell.
+
+| USB command | Result |
+| --- | --- |
+| `ble scan` | Start a four-second passive scan while the shared radio is idle. |
+| `ble scan-results` | Show up to 12 address/type/RSSI entries. An advertisement does not establish identity or GATT compatibility. |
+| `ble config C1:20:00:00:00:01 random` | Save an example target with service `FFE0`, write `FFE1`, notify `FFE2`, and TCP port `2324`. Replace the example address and type. |
+| `ble config MAC public SERVICE TX RX PORT` | Save a custom profile. Use `public` or `random` for the address type. `TX` writes to the peripheral. `RX` receives notifications. |
+| `ble start` | Arm the profile after the Tailnet listener policy is available. Enter the fresh USB passkey on the peripheral. |
+| `ble status` | Show the saved profile, retry policy, and whether GATT or the TCP listener is ready. |
+| `ble retry on` / `ble retry off` | Save the retry policy while stopped. The default is off. |
+| `ble reconnect` | End the current managed BLE session, then arm a new one. |
+| `ble stop` | Revoke the managed BLE session and disarm retries. The saved profile does not change. |
+
+UUIDs accept four or eight hexadecimal digits or a full `8-4-4-4-12` UUID. The TX characteristic must support GATT Write With Response. The RX characteristic must support notifications and have a CCCD. A single characteristic can serve both directions if it has both properties. Ports `23` and `80` belong to the native Tailnet services. Port `2324` is the default for the companion client.
+
+The board opens the raw port only after fresh authenticated LE Secure Connections, GATT discovery, and the notification subscription. The generic tunnel has no unsecured option. The board saves the target profile and retry preference to NVS, not the local arm, a BLE bond, a passkey, or application data. Reboot loads the profile but leaves the tunnel stopped. With retry on, failures back off from one to at most 30 seconds. After Tailnet loss or admission changes, retry waits for the current WireGuard policy. Each new BLE session still needs a fresh USB passkey. The current NimBLE setup does not support unattended authenticated reconnection.
+
+Use a raw TCP client, not a Telnet client. The tunnel sends only bytes from the peripheral, with no prompt, greeting, negotiation, or line ending conversion. It does not parse shell commands, telemetry, or BPM1. If the endpoints use BPM1, they own the authentication and hold the PSK. TCP chunks and GATT notification or write boundaries are not application frames.
+
+The generic tunnel requires an ATT write response before it advances. This response does not prove that the peripheral application consumed the data. Write Without Response remains a legacy-only compatibility mode. If buffers fill or I/O fails or times out, the board closes the session instead of losing bytes silently or retrying uncertain data. TCP EOF also closes the BLE session. A new socket cannot inherit the old session or its queued bytes. Bytes that already reached a peer cannot be recalled.
+
+The generic tunnel, scanner, legacy one-shot bridge, and Android BLE Shell share one BLE radio slot. Stop the tunnel before starting a scan or another BLE role. The existing `board msh` frame and default port still work. Its legacy unsecured option requires physical USB and does not apply to the generic tunnel.
+
+## Legacy Blue Pill DX32-PM1AT bridge
 
 The manufacturer's **DX32-PM1AT Bluetooth Module Technical Manual V1.1**, dated 2026-06-06, is available on the [support page](https://www.bluetoothdx.com/support.html). Sections 23–25 specify **service `FFE0`, write `FFE1` (ESP32-S3 to UART), notify `FFE2` (UART to ESP32-S3)**. These directions are module-specific; do not use a profile for a similarly named module. `AT+PAIR` in §28 selects automatic matching modes and does not establish LE authentication. No AT settings were changed on real hardware.
 
@@ -73,7 +101,7 @@ Use the DX32's verified BLE peripheral address and GAP address type; a broadcast
 python esp-idf/provision-board.py --port COM_PORT msh --address DX32_BLE_MAC --address-type public
 ```
 
-This command's arm acknowledgment is not a BLE connection or a working MSH prompt. After connection to TCP 2324, use a raw TCP client, not Telnet; send Enter if an already-running MSH has not emitted a prompt. The host scan did not find the expected default DX32-PM1AT advertisement, so its configured (possibly renamed) address/type and real radio link remain unverified.
+This command's arm acknowledgment is not a BLE connection or a working MSH prompt. After connection to TCP 2324, use a raw TCP client, not Telnet; send Enter if an already-running MSH has not emitted a prompt. The host scan did not find the expected default DX32-PM1AT advertisement, so its configured (possibly renamed) address/type and real radio link remain unverified. This legacy raw MSH path is not a BPM1 acceptance test.
 
 ### Simulator / host checks
 
