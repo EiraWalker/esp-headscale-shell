@@ -1,4 +1,4 @@
-# ESP-IDF Shell
+# esp-headscale-shell
 
 Native ESP32-S3 firmware for interactive device management over USB, Wi-Fi, Bluetooth LE and a Headscale-managed Tailnet. The firmware runs ESP-IDF and FreeRTOS directly, with an embedded MicroLink client rather than a PC-side VPN gateway or an ESPHome runtime.
 

@@ -1,4 +1,4 @@
-# ESP32-S3 simulation runbook
+# esp-headscale-shell — Simulation runbook
 
 Run the commands below from the repository root in Ubuntu WSL. On Windows, open Ubuntu with `wsl -d Ubuntu` and change to the checkout under `/mnt/<drive>/`. The simulator does not require a physical board.
 
