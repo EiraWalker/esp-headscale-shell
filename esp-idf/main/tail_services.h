@@ -6,21 +6,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Optional raw DX32 stream. Register static hooks before Tailnet activation.
- * session() returns the current nonzero token only for a usable bridge.
- * All I/O and stop operations must reject stale tokens so one socket cannot
- * carry bytes into a newly USB-armed link. read(..., 0) never waits:
- * positive = bytes, zero = no data, negative = failure. write() returns
- * bytes written or <= 0 on failure, honoring a total timeout in ms.
- * stop() must return promptly, without waiting for BLE teardown. */
+/* Plug in one static nonblocking byte stream. Nonzero session tokens and
+ * every operation below are scoped to a single BLE epoch. read returns bytes,
+ * zero for empty, or a negative error. Submit returns a queued prefix (zero
+ * to retry before submission); poll returns its completed length, zero while
+ * pending, or a negative error. Stop revokes the token without waiting. */
 typedef struct {
     uintptr_t (*session)(void);
+    uint16_t (*port)(uintptr_t session);
     void (*stop)(uintptr_t session);
     int (*read)(uintptr_t session, uint8_t *data, size_t size, uint32_t timeout_ms);
-    int (*write)(uintptr_t session, const uint8_t *data, size_t size, uint32_t timeout_ms);
+    int (*submit)(uintptr_t session, const uint8_t *data, size_t size, uint32_t timeout_ms);
+    int (*poll)(uintptr_t session);
 } tail_services_raw_bridge_t;
 
 void tail_services_set_raw_bridge(const tail_services_raw_bridge_t *bridge);
+
+/* Current admitted WireGuard service generation, or zero while unavailable.
+ * Used by the local tunnel manager to invalidate in-progress BLE setup. */
+uint32_t tail_services_raw_generation(void);
 
 /* RAM-only, one Tailnet IPv4 in host byte order. 0 revokes access. */
 void tail_services_configure(uint32_t allowed_peer_host_ip);

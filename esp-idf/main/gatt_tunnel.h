@@ -3,6 +3,7 @@
 #define GATT_TUNNEL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define GATT_TUNNEL_DEFAULT_PORT 2324U
@@ -25,5 +26,11 @@ bool gatt_tunnel_validate(const gatt_tunnel_config_t *config);
 int gatt_tunnel_start(const gatt_tunnel_config_t *config);
 /* Port of the captured, ready BLE epoch; zero on stale or closed epochs. */
 uint16_t gatt_tunnel_port(uintptr_t session);
+
+/* Submit at most one ATT prefix, then poll it to completion before submitting
+ * another. Zero means would-block/pending; negative means close, never retry
+ * an ambiguous submission. Neither call sleeps or runs NimBLE operations. */
+int gatt_tunnel_tx_submit(uintptr_t session, const uint8_t *data, size_t len, uint32_t timeout_ms);
+int gatt_tunnel_tx_poll(uintptr_t session);
 
 #endif

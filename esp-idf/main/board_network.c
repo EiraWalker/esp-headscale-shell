@@ -3,6 +3,7 @@
 #include "board_network_commands.h"
 #include "board_context.h"
 #include "dx32_bridge.h"
+#include "gatt_tunnel.h"
 #include "lan_shell.h"
 #include "provision.h"
 #include "tail_services.h"
@@ -1048,8 +1049,8 @@ static void network_task(void *unused)
 esp_err_t board_network_start(void)
 {
     static const tail_services_raw_bridge_t raw = {
-        .session = dx32_bridge_session, .stop = dx32_bridge_stop_for,
-        .read = dx32_bridge_read_for, .write = dx32_bridge_write_for,
+        .session = dx32_bridge_session, .port = gatt_tunnel_port, .stop = dx32_bridge_stop_for,
+        .read = dx32_bridge_read_for, .submit = gatt_tunnel_tx_submit, .poll = gatt_tunnel_tx_poll,
     };
     tail_services_set_raw_bridge(&raw);
     /* Never erase NVS on failure: that would also remove enrolled identity. */

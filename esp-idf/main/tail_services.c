@@ -411,9 +411,11 @@ static bool telnet_drain(struct telnet *tn)
 
 #define HTTP_PORT 80
 #define TELNET_PORT 23
-#define DX32_PORT 2324
-#define DX32_WRITE_TIMEOUT_US INT64_C(200000)
-#define DX32_INPUT_CHUNK 20
+#define RAW_ATT_TIMEOUT_MS 1000U
+#define RAW_SOCKET_TIMEOUT_US INT64_C(2000000)
+#define RAW_UPLOAD_TIMEOUT_US INT64_C(5000000)
+#define RAW_CHUNK 512
+#define RAW_POLL_US 10000
 #define HTTP_HEADER_TIMEOUT_US INT64_C(3000000)
 #define SERVICE_POLL_US 50000
 #define SERVICE_RETRY_MS 500
@@ -450,13 +452,16 @@ struct raw_stream {
     struct service_client io;
     const tail_services_raw_bridge_t *bridge;
     uintptr_t session;
-    int64_t retry_after;
+    int64_t retry_after, send_deadline, upload_deadline;
+    uint8_t upload[RAW_CHUNK], download[RAW_CHUNK];
+    size_t up_offset, up_len, submitted, down_offset, down_len;
 };
 
 static portMUX_TYPE policy_lock = portMUX_INITIALIZER_UNLOCKED;
 static struct service_policy policy;
 static TaskHandle_t worker;
 static bool worker_starting;
+static uint32_t bound_generation, bound_policy, next_bound_generation;
 
 static uint32_t tail_ip_or_zero(uint32_t ip)
 {
@@ -474,6 +479,23 @@ static struct service_policy get_policy(void)
     const struct service_policy p = policy;
     portEXIT_CRITICAL(&policy_lock);
     return p;
+}
+
+uint32_t tail_services_raw_generation(void)
+{
+    portENTER_CRITICAL(&policy_lock);
+    const uint32_t generation = bound_policy == policy.generation ? bound_generation : 0;
+    portEXIT_CRITICAL(&policy_lock);
+    return generation;
+}
+
+static void publish_bound_generation(uint32_t policy_generation)
+{
+    portENTER_CRITICAL(&policy_lock);
+    bound_policy = policy_generation;
+    if (policy_generation && !++next_bound_generation) ++next_bound_generation;
+    bound_generation = policy_generation ? next_bound_generation : 0;
+    portEXIT_CRITICAL(&policy_lock);
 }
 
 static bool generation_live(uint32_t generation)
@@ -671,13 +693,15 @@ static int accept_peer(int listener, const struct service_policy *p, bool busy)
 
 static void close_raw(struct raw_stream *raw)
 {
-    if (raw->io.fd >= 0) {
-        raw->bridge->stop(raw->session);
-        close_fd(&raw->io.fd);
-    }
+    if (raw->session) raw->bridge->stop(raw->session);
+    close_fd(&raw->io.fd);
     close_fd(&raw->listener);
     raw->bridge = NULL;
     raw->session = 0;
+    raw->up_offset = raw->up_len = raw->submitted = raw->down_offset = raw->down_len = 0;
+    raw->send_deadline = raw->upload_deadline = 0;
+    memset(raw->upload, 0, sizeof(raw->upload));
+    memset(raw->download, 0, sizeof(raw->download));
 }
 
 static bool raw_live(const struct raw_stream *raw)
@@ -688,16 +712,11 @@ static bool raw_live(const struct raw_stream *raw)
 static void open_raw(struct raw_stream *raw, const struct service_policy *p, const struct wg_interface *wg)
 {
     const uintptr_t session = p->bridge ? p->bridge->session() : 0;
-    if (session != raw->session) {
-        close_raw(raw);
-    }
-    if (!session) {
-        return;
-    }
-    if (raw->listener >= 0 || esp_timer_get_time() < raw->retry_after) {
-        return;
-    }
-    int fd = bind_service(wg, DX32_PORT);
+    if (session != raw->session && raw->session) close_raw(raw);
+    if (!session || raw->listener >= 0 || esp_timer_get_time() < raw->retry_after) return;
+    const uint16_t port = p->bridge->port(session);
+    if (!port || port == HTTP_PORT || port == TELNET_PORT) return;
+    int fd = bind_service(wg, port);
     struct wg_interface check;
     if (fd >= 0 && generation_live(p->generation) && get_wg(p->vpn, &check) && same_wg(wg, &check) &&
         p->bridge->session() == session && listen(fd, 1) == 0) {
@@ -710,41 +729,60 @@ static void open_raw(struct raw_stream *raw, const struct service_policy *p, con
     }
 }
 
-/* Keep the raw session completely outside the editor/Telnet codec. */
-static bool pump_raw(struct raw_stream *raw, bool socket_readable)
+static bool raw_client_live(const struct raw_stream *raw)
+{
+    return raw_live(raw) && generation_live(raw->io.generation);
+}
+
+/* At most one socket read/send and one new ATT operation per pass. Neither
+ * direction waits on the other, and backpressure never discards a suffix. */
+static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_writable)
 {
     const tail_services_raw_bridge_t *bridge = raw->bridge;
-    if (!raw_live(raw) || !generation_live(raw->io.generation)) {
-        return false;
-    }
-    uint8_t data[128];
-    if (socket_readable) {
-        /* One ATT-sized upload per worker pass also bounds the delay of
-         * paced write-without-response modules and keeps HTTP/Telnet responsive. */
-        const ssize_t n = recv(raw->io.fd, data, DX32_INPUT_CHUNK, MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && !transient_recv())) {
-            return false;
-        }
-        const int64_t deadline = esp_timer_get_time() + DX32_WRITE_TIMEOUT_US;
-        for (size_t sent = 0; n > 0 && sent < (size_t)n;) {
-            const int64_t left = deadline - esp_timer_get_time();
-            if (left <= 0 || !generation_live(raw->io.generation)) {
-                return false;
-            }
-            size_t pending = (size_t)n - sent;
-            const int count = bridge->write(raw->session, data + sent, pending, (uint32_t)((left + 999) / 1000));
-            if (count <= 0 || (size_t)count > pending) {
-                return false;
-            }
-            sent += count;
+    if (!raw_client_live(raw)) return false;
+    if (raw->submitted) {
+        const int n = bridge->poll(raw->session);
+        if (n < 0 || (n > 0 && (size_t)n != raw->submitted)) return false;
+        if (n > 0) {
+            raw->submitted = 0;
+            raw->up_offset += n;
         }
     }
-    if (!generation_live(raw->io.generation)) {
-        return false;
+    if (raw->up_offset == raw->up_len && socket_readable) {
+        const ssize_t n = recv(raw->io.fd, raw->upload, sizeof(raw->upload), MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && !transient_recv())) return false;
+        if (n > 0) {
+            raw->up_offset = 0;
+            raw->up_len = n;
+            raw->upload_deadline = esp_timer_get_time() + RAW_UPLOAD_TIMEOUT_US;
+        }
     }
-    const int n = bridge->read(raw->session, data, sizeof(data), 0);
-    return n >= 0 && (size_t)n <= sizeof(data) && raw_live(raw) &&
-           send_bytes(&raw->io, data, (size_t)n);
+    if (raw->up_offset != raw->up_len && esp_timer_get_time() >= raw->upload_deadline) return false;
+    if (!raw->submitted && raw->up_offset < raw->up_len) {
+        if (!raw_client_live(raw)) return false;
+        const size_t remaining = raw->up_len - raw->up_offset;
+        const int n = bridge->submit(raw->session, raw->upload + raw->up_offset, remaining, RAW_ATT_TIMEOUT_MS);
+        if (n < 0 || (size_t)n > remaining) return false;
+        raw->submitted = n;
+    }
+    if (!raw_client_live(raw)) return false;
+    if (raw->down_offset == raw->down_len) {
+        const int n = bridge->read(raw->session, raw->download, sizeof(raw->download), 0);
+        if (n < 0 || (size_t)n > sizeof(raw->download)) return false;
+        if (n == 0) return true;
+        raw->down_offset = 0;
+        raw->down_len = n;
+        raw->send_deadline = esp_timer_get_time() + RAW_SOCKET_TIMEOUT_US;
+        socket_writable = true; /* optimistic first nonblocking send */
+    }
+    if (esp_timer_get_time() >= raw->send_deadline || !raw_client_live(raw)) return false;
+    if (socket_writable) {
+        const ssize_t n = send(raw->io.fd, raw->download + raw->down_offset,
+                               raw->down_len - raw->down_offset, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && !transient_recv())) return false;
+        if (n > 0) raw->down_offset += n;
+    }
+    return true;
 }
 
 static int watch_fd(int fd, int max, fd_set *readable)
@@ -772,6 +810,7 @@ static void service_worker(void *arg)
         struct wg_interface wg;
         const bool usable = policy_ready(&p) && get_wg(p.vpn, &wg);
         if (!usable || running_generation != p.generation || !same_wg(&active, &wg)) {
+            publish_bound_generation(0);
             close_raw(&raw);
             close_fd(&http);
             close_fd(&telnet);
@@ -794,22 +833,26 @@ static void service_worker(void *arg)
             bind_warning = false;
             active = wg;
             running_generation = p.generation;
+            publish_bound_generation(running_generation);
             ESP_LOGI(TAG, "Tailnet Telnet/HTTP listeners ready");
         }
         open_raw(&raw, &p, &active);
 
-        fd_set readable;
+        fd_set readable, writable;
         FD_ZERO(&readable);
+        FD_ZERO(&writable);
         int max = watch_fd(http, -1, &readable);
         max = watch_fd(telnet, max, &readable);
         max = watch_fd(web.fd, max, &readable);
         max = watch_fd(shell.io.fd, max, &readable);
         max = watch_fd(raw.listener, max, &readable);
-        max = watch_fd(raw.io.fd, max, &readable);
-        struct timeval wait = {.tv_usec = SERVICE_POLL_US};
-        const int rc = select(max + 1, &readable, NULL, NULL, &wait);
+        if (raw.up_offset == raw.up_len) max = watch_fd(raw.io.fd, max, &readable);
+        if (raw.down_offset < raw.down_len) max = watch_fd(raw.io.fd, max, &writable);
+        struct timeval wait = {.tv_usec = raw.io.fd >= 0 ? RAW_POLL_US : SERVICE_POLL_US};
+        const int rc = select(max + 1, &readable, &writable, NULL, &wait);
         if (rc < 0) {
             if (errno != EINTR) {
+                publish_bound_generation(0);
                 close_fd(&http);
                 close_fd(&telnet);
                 close_fd(&web.fd);
@@ -855,7 +898,8 @@ static void service_worker(void *arg)
                 }
             }
         }
-        if (raw.io.fd >= 0 && !pump_raw(&raw, rc > 0 && FD_ISSET(raw.io.fd, &readable))) {
+        if (raw.io.fd >= 0 && !pump_raw(&raw, rc > 0 && FD_ISSET(raw.io.fd, &readable),
+                                      rc > 0 && FD_ISSET(raw.io.fd, &writable))) {
             close_raw(&raw);
         }
         if (raw.listener >= 0 && rc > 0 && FD_ISSET(raw.listener, &readable)) {
@@ -878,7 +922,7 @@ static void change_policy(uint32_t ip, bool is_peer)
     const bool changed = *field != ip;
     if (changed) {
         *field = ip;
-        ++policy.generation;
+        if (!++policy.generation) ++policy.generation;
     }
     TaskHandle_t notify = changed ? worker : NULL;
     const bool start = !worker && !worker_starting && policy_ready(&policy);
@@ -913,14 +957,14 @@ void tail_services_update(uint32_t vpn_host_ip)
 
 void tail_services_set_raw_bridge(const tail_services_raw_bridge_t *bridge)
 {
-    if (bridge && (!bridge->session || !bridge->stop || !bridge->read || !bridge->write)) {
+    if (bridge && (!bridge->session || !bridge->port || !bridge->stop || !bridge->read || !bridge->submit || !bridge->poll)) {
         bridge = NULL;
     }
     portENTER_CRITICAL(&policy_lock);
     const bool changed = policy.bridge != bridge;
     if (changed) {
         policy.bridge = bridge;
-        ++policy.generation;
+        if (!++policy.generation) ++policy.generation;
     }
     TaskHandle_t notify = changed ? worker : NULL;
     portEXIT_CRITICAL(&policy_lock);

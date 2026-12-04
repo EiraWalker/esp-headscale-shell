@@ -843,56 +843,67 @@ int dx32_bridge_read_for(uintptr_t session, uint8_t *data, size_t len, uint32_t 
     }
 }
 
+static int tx_submit_until(uintptr_t session, const uint8_t *data, size_t len, int64_t deadline)
+{
+    portENTER_CRITICAL(&lock);
+    int count = 0;
+    const int64_t now = esp_timer_get_time();
+    if (!io.ready || io.epoch != session) {
+        count = -ENOTCONN;
+    } else if (io.tx_state != TX_EMPTY) {
+        count = -EBUSY;
+    } else if (now >= deadline) {
+        count = -ETIMEDOUT;
+    } else if (now >= io.tx_allowed_at) {
+        count = len < io.tx_payload ? len : io.tx_payload;
+        memcpy(io.tx, data, count);
+        io.tx_len = count;
+        io.tx_deadline = deadline;
+        io.tx_state = TX_QUEUED;
+    }
+    portEXIT_CRITICAL(&lock);
+    if (count > 0) wake_host();
+    return count;
+}
+
+int gatt_tunnel_tx_submit(uintptr_t session, const uint8_t *data, size_t len, uint32_t timeout_ms)
+{
+    if (!data || !len || !timeout_ms) return -EINVAL;
+    return tx_submit_until(session, data, len, io_deadline(timeout_ms));
+}
+
+int gatt_tunnel_tx_poll(uintptr_t session)
+{
+    int count = 0;
+    portENTER_CRITICAL(&lock);
+    if (!io.ready || io.epoch != session) {
+        count = -ENOTCONN;
+    } else if (io.tx_state == TX_EMPTY) {
+        count = -EINVAL;
+    } else if (io.tx_state == TX_ACK) {
+        count = io.tx_len;
+        io.tx_state = TX_EMPTY;
+    } else if (esp_timer_get_time() >= io.tx_deadline) {
+        revoke_locked();
+        count = -ETIMEDOUT;
+    }
+    portEXIT_CRITICAL(&lock);
+    if (count == -ETIMEDOUT) wake_host();
+    return count;
+}
+
 int dx32_bridge_write_for(uintptr_t session, const uint8_t *data, size_t len, uint32_t timeout_ms)
 {
-    if (!len || !data) {
-        return len ? -EINVAL : 0;
-    }
-    size_t count = 0;
-    int64_t deadline = io_deadline(timeout_ms);
-    bool submitted = false;
-    portENTER_CRITICAL(&lock);
-    for (;;) {
-        int64_t now = esp_timer_get_time();
-        if (!io.ready || io.epoch != session) {
-            portEXIT_CRITICAL(&lock);
-            return -ENOTCONN;
-        }
-        if (submitted && io.tx_state == TX_ACK) {
-            io.tx_state = TX_EMPTY;
-            portEXIT_CRITICAL(&lock);
-            return count;
-        }
-        if (now >= deadline) {
-            if (submitted) {
-                revoke_locked();
-            }
-            portEXIT_CRITICAL(&lock);
-            if (submitted) {
-                wake_host();
-            }
-            return timeout_ms ? -ETIMEDOUT : -EAGAIN;
-        }
-        if (!submitted && io.tx_state != TX_EMPTY) {
-            portEXIT_CRITICAL(&lock);
-            return -EBUSY;
-        }
-        bool queue = !submitted && now >= io.tx_allowed_at;
-        if (queue) {
-            count = len < io.tx_payload ? len : io.tx_payload;
-            memcpy(io.tx, data, count);
-            io.tx_len = count;
-            io.tx_deadline = deadline;
-            io.tx_state = TX_QUEUED;
-            submitted = true;
-        }
-        portEXIT_CRITICAL(&lock);
-        if (queue) {
-            wake_host();
-        }
+    if (!len || !data) return len ? -EINVAL : 0;
+    const int64_t deadline = io_deadline(timeout_ms);
+    int n;
+    while (!(n = tx_submit_until(session, data, len, deadline))) vTaskDelay(1);
+    if (n < 0) return n == -ETIMEDOUT && !timeout_ms ? -EAGAIN : n;
+    do {
         vTaskDelay(1);
-        portENTER_CRITICAL(&lock);
-    }
+        n = gatt_tunnel_tx_poll(session);
+    } while (!n);
+    return n;
 }
 
 int dx32_bridge_read(uint8_t *data, size_t len, uint32_t timeout_ms)

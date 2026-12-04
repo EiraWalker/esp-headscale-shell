@@ -25,7 +25,7 @@ bool board_admin_poll(board_admin_session_t *session, board_console_t *console)
 struct endpoint {
     bool open, nonblock, device, listener;
     uint16_t port;
-    uint8_t output[256];
+    uint8_t output[2048];
     size_t used;
 };
 static struct endpoint sockets[40];
@@ -39,11 +39,13 @@ static int http_listener = -1, telnet_listener = -1, raw_listener = -1;
 static int http_client = -1, telnet_client = -1, raw_client = -1, rejected = -1;
 static TaskHandle_t task;
 static jmp_buf finish;
-static const uint8_t binary[] = {0, 255, '\r', 0, '\r', '\n', 27, '[', 'D', 128};
+static uint8_t binary[1373];
 static uint8_t dx_input[sizeof(binary)];
-static size_t dx_used;
+static size_t dx_used, dx_queued, rx_given, tcp_given;
+static unsigned blocked_sends, ack_wait;
 
 static uintptr_t dx_session(void) { return armed ? ble_session : 0; }
+static uint16_t dx_port(uintptr_t session) { return session == dx_session() ? 4324 : 0; }
 static void dx_stop(uintptr_t session)
 {
     if (session != dx_session()) return;
@@ -53,22 +55,36 @@ static void dx_stop(uintptr_t session)
 static int dx_read(uintptr_t session, uint8_t *out, size_t capacity, uint32_t timeout)
 {
     if (session != dx_session()) return -ENOTCONN;
-    assert(armed && !timeout && capacity >= sizeof(binary));
-    if (!data_available) return 0;
-    data_available = false;
-    memcpy(out, binary, sizeof(binary));
-    return sizeof(binary);
+    assert(armed && !timeout && capacity >= 113);
+    if (!data_available || rx_given == sizeof(binary)) return 0;
+    size_t n = sizeof(binary) - rx_given;
+    if (n > 113) n = 113;
+    memcpy(out, binary + rx_given, n);
+    rx_given += n;
+    return n;
 }
-static int dx_write(uintptr_t session, const uint8_t *in, size_t len, uint32_t timeout)
+static int dx_submit(uintptr_t session, const uint8_t *in, size_t len, uint32_t timeout)
 {
     if (session != dx_session()) return -ENOTCONN;
-    assert(phase != 9 && "old TCP socket must not send into replacement BLE session");
-    assert(armed && timeout > 0 && timeout <= 200 && dx_used + len <= sizeof(dx_input));
-    /* Force short writes: the stream may not silently discard a suffix. */
-    dx_input[dx_used++] = *in;
-    return 1;
+    assert(phase != 10 && "old TCP socket must not send into replacement BLE session");
+    assert(armed && timeout > 0 && !dx_queued && dx_used + len <= sizeof(dx_input));
+    size_t n = len < 61 ? len : 61;
+    memcpy(dx_input + dx_used, in, n);
+    dx_queued = n;
+    ack_wait = 1;
+    return n;
 }
-static const tail_services_raw_bridge_t hooks = {dx_session, dx_stop, dx_read, dx_write};
+static int dx_poll(uintptr_t session)
+{
+    if (session != dx_session()) return -ENOTCONN;
+    assert(dx_queued);
+    if (ack_wait) { --ack_wait; return 0; }
+    size_t n = dx_queued;
+    dx_queued = 0;
+    dx_used += n;
+    return n;
+}
+static const tail_services_raw_bridge_t hooks = {dx_session, dx_port, dx_stop, dx_read, dx_submit, dx_poll};
 
 esp_err_t esp_netif_tcpip_exec(esp_err_t (*cb)(void *), void *ctx) { return cb(ctx); }
 int64_t esp_timer_get_time(void) { return clock_us; }
@@ -102,7 +118,7 @@ unsigned ulTaskNotifyTake(int clear, int wait)
         assert(http_listener < 0 && telnet_listener < 0); /* SO_BINDTODEVICE failed; no fallback. */
         reject_device = false;
     } else {
-        assert(phase == 12 && stops == 1 && !armed);
+        assert(phase == 15 && stops == 2 && !armed);
         for (unsigned i = 0; i < next_fd; ++i) assert(!sockets[i].open);
         longjmp(finish, 1);
     }
@@ -161,7 +177,7 @@ int listen(int fd, int backlog)
     switch (sockets[fd].port) {
     case 80: http_listener = fd; break;
     case 23: telnet_listener = fd; break;
-    case 2324: assert(armed); raw_listener = fd; break;
+    case 4324: assert(armed); raw_listener = fd; break;
     default: assert(0);
     }
     sockets[fd].listener = true;
@@ -189,6 +205,11 @@ ssize_t send(int fd, const void *bytes, size_t len, int flags)
 {
     struct endpoint *ep = &sockets[fd];
     assert(ep->open && ep->nonblock && fd != rejected && flags == MSG_DONTWAIT);
+    if (fd == raw_client) {
+        assert(phase == 8 || phase == 9);
+        if (++blocked_sends % 3 == 1) { errno = EAGAIN; return -1; }
+        if (len > 17) len = 17;
+    }
     assert(ep->used + len < sizeof(ep->output));
     memcpy(ep->output + ep->used, bytes, len);
     ep->used += len;
@@ -198,15 +219,22 @@ ssize_t recv(int fd, void *bytes, size_t len, int flags)
 {
     assert(sockets[fd].open && sockets[fd].nonblock && flags == MSG_DONTWAIT);
     if (fd == raw_client) {
-        if (phase == 9) {
+        if (phase == 10) {
             old_raw_listener = raw_listener;
             old_raw_client = raw_client;
             ++ble_session; /* BLE disconnect + USB rearm races with socket recv. */
             dx_used = 0;
+            *(uint8_t *)bytes = 0xa5;
+            return 1;
         }
-        assert((phase == 8 || phase == 9) && len >= sizeof(binary));
-        memcpy(bytes, binary, sizeof(binary));
-        return sizeof(binary);
+        if (phase == 13) return 0; /* TCP EOF must revoke this BLE epoch. */
+        assert((phase == 8 || phase == 9) && tcp_given < sizeof(binary));
+        size_t n = sizeof(binary) - tcp_given;
+        if (n > 211) n = 211;
+        assert(n <= len);
+        memcpy(bytes, binary + tcp_given, n);
+        tcp_given += n;
+        return n;
     }
     assert(fd == http_client && len >= 4);
     ++reads;
@@ -216,9 +244,10 @@ ssize_t recv(int fd, void *bytes, size_t len, int flags)
 
 int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct timeval *timeout)
 {
-    assert(nfds > http_listener && nfds > telnet_listener && !writable && !errors && timeout->tv_usec <= 50000);
-    const fd_set watched = *readable;
+    assert(nfds > http_listener && nfds > telnet_listener && writable && !errors && timeout->tv_usec <= 50000);
+    const fd_set watched = *readable, writes = *writable;
     FD_ZERO(readable);
+    FD_ZERO(writable);
     ++phase;
     switch (phase) {
     case 1:
@@ -267,25 +296,47 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         FD_SET(raw_listener, readable); /* an allowed but busy second peer */
         return 2;
     case 9:
-        assert(dx_used == sizeof(binary) && !memcmp(dx_input, binary, sizeof(binary)));
-        assert(sockets[raw_client].used == sizeof(binary) && !memcmp(sockets[raw_client].output, binary, sizeof(binary)));
         assert(!sockets[rejected].open && armed && !stops);
+        if (dx_used != sizeof(binary) || sockets[raw_client].used != sizeof(binary)) {
+            int ready = 0;
+            if (tcp_given < sizeof(binary) && FD_ISSET(raw_client, &watched)) {
+                FD_SET(raw_client, readable);
+                ++ready;
+            }
+            if (FD_ISSET(raw_client, &writes)) { FD_SET(raw_client, writable); ++ready; }
+            --phase;
+            return ready;
+        }
+        assert(!memcmp(dx_input, binary, sizeof(binary)));
+        assert(!memcmp(sockets[raw_client].output, binary, sizeof(binary)));
+        return 0;
+    case 10:
         FD_SET(raw_client, readable);
         return 1;
-    case 10:
+    case 11:
         assert(!sockets[old_raw_listener].open && !sockets[old_raw_client].open && armed && !stops && !dx_used);
         raw_client = -1;
         return 0;
-    case 11:
+    case 12:
         assert(sockets[raw_listener].open && armed);
         FD_SET(raw_listener, readable);
         return 1;
-    case 12:
+    case 13:
         assert(sockets[raw_client].open && armed && !stops);
-        tail_services_update(0);
         FD_SET(raw_client, readable);
+        return 1;
+    case 14:
+        assert(!sockets[raw_client].open && !armed && stops == 1);
+        ++ble_session;
+        armed = true;
+        raw_client = -1;
+        return 0;
+    case 15:
+        assert(sockets[raw_listener].open && armed && tail_services_raw_generation());
+        tail_services_update(0);
+        assert(!tail_services_raw_generation());
         FD_SET(telnet_client, readable);
-        return 2;
+        return 1;
     default:
         assert(0);
         return -1;
@@ -294,6 +345,7 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
 
 int main(void)
 {
+    for (size_t i = 0; i < sizeof(binary); ++i) binary[i] = (uint8_t)(i * 131U);
     wg.ip = htonl(VPN);
     wg.state = wg.output = &wg;
     tail_services_set_raw_bridge(&hooks);
