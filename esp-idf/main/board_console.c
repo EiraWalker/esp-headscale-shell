@@ -970,7 +970,9 @@ static void show_history(board_console_t *console)
     }
 }
 
-static const char *const roots[] = {"board", "clear", "help", "history", "resize", "retval"};
+static const char *const roots[] = {
+    "board", "clear", "headscale", "help", "history", "resize", "retval", "wifi"
+};
 
 static void complete(board_console_t *console)
 {
@@ -982,23 +984,51 @@ static void complete(board_console_t *console)
     while (start < console->cursor && console->line[start] == ' ') {
         ++start;
     }
-    const bool subcommand = console->cursor - start > 5 &&
-                            memcmp(console->line + start, "board ", 6) == 0;
-    if (subcommand) {
-        start += 6;
+    enum { ROOT, BOARD, WIFI, HEADSCALE } group = ROOT;
+    size_t word_end = start;
+    while (word_end < console->cursor && console->line[word_end] != ' ') {
+        ++word_end;
+    }
+    if (word_end < console->cursor) {
+        const char *word = console->line + start;
+        const size_t len = word_end - start;
+        if (word_is(word, len, "board")) group = BOARD;
+        else if (word_is(word, len, "wifi")) group = WIFI;
+        else if (word_is(word, len, "headscale")) group = HEADSCALE;
+        else return;
+        if ((group == WIFI || group == HEADSCALE) && !is_admin(console)) return;
+        start = word_end;
         while (start < console->cursor && console->line[start] == ' ') {
             ++start;
         }
     }
-    const char *matches[COMMAND_COUNT];
+
+    const size_t wifi_count = sizeof(wifi_commands) / sizeof(wifi_commands[0]);
+    const size_t head_count = sizeof(head_commands) / sizeof(head_commands[0]);
+    const size_t total = group == BOARD ? COMMAND_COUNT :
+                         group == WIFI ? wifi_count + 1 :
+                         group == HEADSCALE ? head_count + 1 :
+                         sizeof(roots) / sizeof(roots[0]);
+    /* The sum is a compile-time upper bound for every candidate group. */
+    const char *matches[COMMAND_COUNT + sizeof(roots) / sizeof(roots[0]) +
+                        sizeof(wifi_commands) / sizeof(wifi_commands[0]) +
+                        sizeof(head_commands) / sizeof(head_commands[0]) + 1];
     size_t count = 0;
     const size_t prefix = console->cursor - start;
-    const size_t total = subcommand ? COMMAND_COUNT : sizeof(roots) / sizeof(roots[0]);
     for (size_t i = 0; i < total; ++i) {
-        if (subcommand && commands[i].admin_only && !is_admin(console)) {
-            continue;
+        const char *name;
+        if (group == BOARD) {
+            if (commands[i].admin_only && !is_admin(console)) continue;
+            name = commands[i].name;
+        } else if (group == WIFI) {
+            name = i == wifi_count ? "help" : wifi_commands[i].verb;
+        } else if (group == HEADSCALE) {
+            name = i == head_count ? "help" : head_commands[i].verb;
+        } else {
+            name = roots[i];
+            if (!is_admin(console) &&
+                (strcmp(name, "wifi") == 0 || strcmp(name, "headscale") == 0)) continue;
         }
-        const char *name = subcommand ? commands[i].name : roots[i];
         if (prefix <= strlen(name) && memcmp(console->line + start, name, prefix) == 0) {
             matches[count++] = name;
         }

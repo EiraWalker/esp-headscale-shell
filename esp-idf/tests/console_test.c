@@ -593,8 +593,65 @@ static void test_authorized_tailnet_has_usb_command_permissions(void)
     CHECK(raw.tailnet_count == 1);
 }
 
+static void check_completion(unsigned flags, const char *input, const char *expected,
+                             const char *listed, const char *not_listed)
+{
+    struct capture cap = {0};
+    board_console_t console;
+    board_console_init(&console, collect, &cap, flags, NULL, NULL, NULL);
+    stream(&console, input);
+    CHECK(console.len == strlen(expected));
+    CHECK(memcmp(console.line, expected, console.len) == 0);
+    if (listed) CHECK(strstr(cap.data, listed));
+    if (not_listed) CHECK(!strstr(cap.data, not_listed));
+}
+
+static void test_network_tab_completion(void)
+{
+    const unsigned admins[] = {BOARD_CONSOLE_PHYSICAL_USB, BOARD_CONSOLE_AUTHORIZED_TAILNET};
+    for (size_t i = 0; i < sizeof(admins) / sizeof(admins[0]); ++i) {
+        const unsigned flags = admins[i];
+        check_completion(flags, "wi\t", "wifi ", NULL, NULL);
+        check_completion(flags, "heads\t", "headscale ", NULL, NULL);
+        check_completion(flags, "wifi \t", "wifi ",
+                         "  scan  connect  disconnect  reconnect  status  help", NULL);
+        check_completion(flags, "headscale \t", "headscale ",
+                         "  login-server  authkey  up  down  status  peers  reconnect  help", NULL);
+        check_completion(flags, "wifi s\t", "wifi s", "  scan  status", NULL);
+        check_completion(flags, "wifi sc\t", "wifi scan ", NULL, NULL);
+        check_completion(flags, "wifi st\t", "wifi status ", NULL, NULL);
+        check_completion(flags, "wifi c\t", "wifi connect ", NULL, NULL);
+        check_completion(flags, "wifi d\t", "wifi disconnect ", NULL, NULL);
+        check_completion(flags, "wifi r\t", "wifi reconnect ", NULL, NULL);
+        check_completion(flags, "wifi h\t", "wifi help ", NULL, NULL);
+        check_completion(flags, "headscale l\t", "headscale login-server ", NULL, NULL);
+        check_completion(flags, "headscale a\t", "headscale authkey ", NULL, NULL);
+        check_completion(flags, "headscale u\t", "headscale up ", NULL, NULL);
+        check_completion(flags, "headscale d\t", "headscale down ", NULL, NULL);
+        check_completion(flags, "headscale s\t", "headscale status ", NULL, NULL);
+        check_completion(flags, "headscale p\t", "headscale peers ", NULL, NULL);
+        check_completion(flags, "headscale r\t", "headscale reconnect ", NULL, NULL);
+        check_completion(flags, "headscale h\t", "headscale help ", NULL, NULL);
+        check_completion(flags, "  wifi   sc\t", "  wifi   scan ", NULL, NULL);
+        check_completion(flags, "wifi xyz\t", "wifi xyz", NULL, NULL);
+        check_completion(flags, "wifi connect AP\t", "wifi connect AP", NULL, NULL);
+        check_completion(flags, "wifi con AP\x1b[D\x1b[D\x1b[D\t", "wifi connect AP", NULL, NULL);
+        check_completion(flags, "board ver\t", "board version ", NULL, NULL);
+    }
+
+    /* LAN TLS and Android BLE consoles are not administrative. */
+    check_completion(0, "wi\t", "wi", NULL, NULL);
+    check_completion(0, "heads\t", "heads", NULL, NULL);
+    check_completion(0, "\t", "", "  board  clear  help  history  resize  retval", "headscale");
+    check_completion(0, "wifi \t", "wifi ", NULL, "  scan");
+    check_completion(0, "headscale \t", "headscale ", NULL, "  authkey");
+    check_completion(0, "board pr\t", "board pr", NULL, "  provision");
+    check_completion(0, "board ver\t", "board version ", NULL, NULL);
+}
+
 int main(void)
 {
+    test_network_tab_completion();
     test_authorized_tailnet_has_usb_command_permissions();
     test_network_management_is_discoverable_on_usb();
     test_network_management_usb_dispatch_and_hidden_input();
