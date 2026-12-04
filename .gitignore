@@ -4,6 +4,7 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE
 !/BOARD-SHELL.md
 !/upstream-lock.json
 !/Initialize-ZephyrLan.ps1

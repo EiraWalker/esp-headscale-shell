@@ -1,6 +1,6 @@
 # Native ESP-IDF ESP32-S3 Tailnet console
 
-This is the `esp-idf` migration branch. It does not run a Python reverse gateway or an ESPHome runtime. The firmware builds against the actual vendored **MicroLink** protocol client shipped by `Csontikka/esphome-tailscale` `v0.5.36` (Git `b2521f0eb2082c89e139c2b017247a9820165974`). Its ESPHome C++ wrapper is for ESPHome code generation and Home Assistant, which are not required by the native IDF application. The original Zephyr worktree remains on `main`; old root-level firmware/client commands describe that baseline rather than the ESP-IDF build.
+The native ESP-IDF firmware is maintained on the `main` branch. It runs the pinned **MicroLink** protocol client from `Csontikka/esphome-tailscale` `v0.5.36` (Git `b2521f0eb2082c89e139c2b017247a9820165974`) directly on the MCU, without a Python reverse gateway, ESPHome runtime or Home Assistant. See the [project overview](../README.md) for the feature list, roadmap and licensing.
 
 ## Build inputs
 
