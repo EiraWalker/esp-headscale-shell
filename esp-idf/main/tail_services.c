@@ -413,7 +413,7 @@ static bool telnet_drain(struct telnet *tn)
 #define TELNET_PORT 23
 #define RAW_ATT_TIMEOUT_MS 1000U
 #define RAW_SOCKET_TIMEOUT_US INT64_C(2000000)
-#define RAW_UPLOAD_TIMEOUT_US INT64_C(5000000)
+#define RAW_UPLOAD_IDLE_TIMEOUT_US INT64_C(5000000)
 #define RAW_CHUNK 512
 #define RAW_POLL_US 10000
 #define HTTP_HEADER_TIMEOUT_US INT64_C(3000000)
@@ -456,6 +456,7 @@ struct raw_stream {
     int64_t retry_after, send_deadline, upload_deadline;
     uint8_t upload[RAW_CHUNK], download[RAW_CHUNK];
     size_t up_offset, up_len, submitted, down_offset, down_len;
+    bool peer_eof;
 };
 
 static portMUX_TYPE policy_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -719,6 +720,7 @@ static void close_raw(struct raw_stream *raw)
     raw->binding = 0;
     raw->up_offset = raw->up_len = raw->submitted = raw->down_offset = raw->down_len = 0;
     raw->send_deadline = raw->upload_deadline = 0;
+    raw->peer_eof = false;
     memset(raw->upload, 0, sizeof(raw->upload));
     memset(raw->download, 0, sizeof(raw->download));
 }
@@ -757,8 +759,8 @@ static bool raw_client_live(const struct raw_stream *raw)
            raw->binding == tail_services_raw_generation();
 }
 
-/* At most one socket read/send and one new ATT operation per pass. Neither
- * direction waits on the other, and backpressure never discards a suffix. */
+/* At most one socket read/send and one new ATT operation per pass. After
+ * orderly EOF, only the already buffered upload and download may drain. */
 static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_writable)
 {
     const tail_services_raw_bridge_t *bridge = raw->bridge;
@@ -769,7 +771,8 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
          * consuming more TCP bytes while the upload slice is occupied. */
         uint8_t byte;
         const ssize_t n = recv(raw->io.fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
-        if (n == 0 || (n < 0 && !transient_recv())) return false;
+        if (n < 0 && !transient_recv()) return false;
+        if (n == 0) raw->peer_eof = true;
     }
     if (raw->submitted) {
         const int n = bridge->poll(raw->session);
@@ -777,15 +780,17 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
         if (n > 0) {
             raw->submitted = 0;
             raw->up_offset += n;
+            raw->upload_deadline = esp_timer_get_time() + RAW_UPLOAD_IDLE_TIMEOUT_US;
         }
     }
-    if (raw->up_offset == raw->up_len && socket_readable) {
+    if (!raw->peer_eof && raw->up_offset == raw->up_len && socket_readable) {
         const ssize_t n = recv(raw->io.fd, raw->upload, sizeof(raw->upload), MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && !transient_recv())) return false;
+        if (n < 0 && !transient_recv()) return false;
+        if (n == 0) raw->peer_eof = true;
         if (n > 0) {
             raw->up_offset = 0;
             raw->up_len = n;
-            raw->upload_deadline = esp_timer_get_time() + RAW_UPLOAD_TIMEOUT_US;
+            raw->upload_deadline = esp_timer_get_time() + RAW_UPLOAD_IDLE_TIMEOUT_US;
         }
     }
     if (!raw->submitted && raw->up_offset < raw->up_len) {
@@ -800,6 +805,7 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
     }
     if (!raw_client_live(raw)) return false;
     if (raw->down_offset == raw->down_len) {
+        if (raw->peer_eof) return raw->up_offset < raw->up_len;
         const int n = bridge->read(raw->session, raw->download, sizeof(raw->download), 0);
         if (n < 0 || (size_t)n > sizeof(raw->download)) return false;
         if (n == 0) return true;
@@ -808,14 +814,20 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
         raw->send_deadline = esp_timer_get_time() + RAW_SOCKET_TIMEOUT_US;
         socket_writable = true; /* optimistic first nonblocking send */
     }
-    if (esp_timer_get_time() >= raw->send_deadline || !raw_client_live(raw)) return false;
+    if (!raw_client_live(raw)) return false;
+    if (esp_timer_get_time() >= raw->send_deadline) {
+        if (!raw->peer_eof) return false;
+        /* A blocked download must not cut short the buffered upload at EOF. */
+        raw->down_offset = raw->down_len;
+        return raw->up_offset < raw->up_len;
+    }
     if (socket_writable) {
         const ssize_t n = send(raw->io.fd, raw->download + raw->down_offset,
                                raw->down_len - raw->down_offset, MSG_DONTWAIT);
         if (n == 0 || (n < 0 && !transient_recv())) return false;
         if (n > 0) raw->down_offset += n;
     }
-    return true;
+    return !raw->peer_eof || raw->up_offset < raw->up_len || raw->down_offset < raw->down_len;
 }
 
 static int watch_fd(int fd, int max, fd_set *readable)
@@ -879,7 +891,7 @@ static void service_worker(void *arg)
         max = watch_fd(web.fd, max, &readable);
         max = watch_fd(shell.io.fd, max, &readable);
         max = watch_fd(raw.listener, max, &readable);
-        if (raw.up_offset == raw.up_len) max = watch_fd(raw.io.fd, max, &readable);
+        if (!raw.peer_eof && raw.up_offset == raw.up_len) max = watch_fd(raw.io.fd, max, &readable);
         if (raw.down_offset < raw.down_len) max = watch_fd(raw.io.fd, max, &writable);
         struct timeval wait = {.tv_usec = raw.io.fd >= 0 ? RAW_POLL_US : SERVICE_POLL_US};
         const int rc = select(max + 1, &readable, &writable, NULL, &wait);

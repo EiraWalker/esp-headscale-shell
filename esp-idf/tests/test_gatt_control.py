@@ -13,6 +13,13 @@ from dx32_contract import HERE, MAIN, SDK_HEADERS
 NVS_H = '''
 #include <stddef.h>
 #define ESP_OK 0
+#define ESP_ERR_NVS_NOT_INITIALIZED 0x1101
+#define ESP_ERR_NVS_READ_ONLY 0x1104
+#define ESP_ERR_NVS_NOT_ENOUGH_SPACE 0x1105
+#define ESP_ERR_NVS_INVALID_NAME 0x1106
+#define ESP_ERR_NVS_INVALID_HANDLE 0x1107
+#define ESP_ERR_NVS_REMOVE_FAILED 0x1108
+#define ESP_ERR_NVS_VALUE_TOO_LONG 0x110e
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
 typedef int esp_err_t;

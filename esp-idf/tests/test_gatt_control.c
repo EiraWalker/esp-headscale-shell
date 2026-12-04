@@ -12,7 +12,8 @@
 static int64_t now;
 static uint32_t binding, used_binding;
 static unsigned starts, stops, arms, commits, cancellations;
-static bool managed, ready, leased, scanning, fail_commit;
+static bool managed, ready, leased, scanning, fail_open, fail_commit;
+static esp_err_t set_error;
 static uint8_t committed[160], staged[160];
 static size_t committed_len, staged_len;
 static gatt_tunnel_config_t used_config;
@@ -83,7 +84,12 @@ static void drain(void)
 }
 
 esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *out)
-{ assert(!strcmp(name, "gatt_tunnel")); *out = mode; return 0; }
+{
+    assert(!strcmp(name, "gatt_tunnel"));
+    if (fail_open) return ESP_ERR_NVS_NOT_INITIALIZED;
+    *out = mode;
+    return ESP_OK;
+}
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out, size_t *size)
 {
     assert(handle == NVS_READONLY && !strcmp(key, "profile_v1"));
@@ -95,6 +101,12 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out, size_t *
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, size_t size)
 {
     assert(handle == NVS_READWRITE && !strcmp(key, "profile_v1") && size <= sizeof(staged));
+    if (set_error == ESP_ERR_NVS_REMOVE_FAILED) {
+        /* The new blob survives close and is visible after NVS reinitialization. */
+        memcpy(committed, data, size);
+        committed_len = size;
+    }
+    if (set_error != ESP_OK) return set_error;
     staged_len = size;
     memcpy(staged, data, size);
     return 0;
@@ -102,7 +114,7 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, s
 esp_err_t nvs_commit(nvs_handle_t handle)
 {
     assert(handle == NVS_READWRITE && staged_len);
-    if (fail_commit) return 1;
+    if (fail_commit) return ESP_ERR_NVS_INVALID_HANDLE;
     committed_len = staged_len;
     memcpy(committed, staged, staged_len);
     ++commits;
@@ -128,11 +140,16 @@ static void command(board_console_t *console, const char *line, const char *expe
 {
     output_len = 0;
     assert(board_console_feed(console, (const uint8_t *)line, strlen(line)));
+    if (!strstr(output, expect)) fprintf(stderr, "Expected: %s\nOutput: %s\n", expect, output);
     assert(strstr(output, expect));
 }
 
 int main(void)
 {
+    static const char uncertain_save[] = "BLE save uncertain; running settings unchanged. "
+        "After reboot, run ble status before arming; new settings may have loaded\r\n";
+    static const char initial_status[] = "BLE stopped; retry on; C1:20:00:00:00:01 random; "
+        "service 12345678-90ab-cdef-fedc-ba0987654321 TX ffa1 RX ffa2; TCP 44324\r\n";
     board_console_t usb, remote;
     board_console_init(&usb, writer, NULL, BOARD_CONSOLE_PHYSICAL_USB, NULL, &hooks, NULL);
     board_console_init(&remote, writer, NULL, BOARD_CONSOLE_AUTHORIZED_TAILNET, NULL, &hooks, NULL);
@@ -148,10 +165,17 @@ int main(void)
             "BLE profile saved");
     command(&usb, "ble retry on\r", "needs fresh pairing");
     assert(commits == 2 && committed_len);
+    fail_open = true;
+    command(&usb, "ble config 06:05:04:03:02:01 public\r", "Could not save BLE profile\r\n");
+    fail_open = false;
+    set_error = ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+    command(&usb, "ble retry off\r", "Could not save retry policy\r\n");
+    set_error = ESP_OK;
     fail_commit = true;
-    command(&usb, "ble config 06:05:04:03:02:01 public\r", "Could not save");
+    command(&usb, "ble config 06:05:04:03:02:01 public\r", uncertain_save);
+    command(&usb, "ble retry off\r", uncertain_save);
     fail_commit = false;
-    command(&usb, "ble status\r", "TCP 44324");
+    command(&usb, "ble status\r", initial_status);
     binding = 3;
     board_gatt_control_init();
     board_gatt_control_poll();
@@ -242,6 +266,19 @@ int main(void)
     scan_callback(&done, scan_arg); /* SDK completes after the watchdog, before the USB poll. */
     command(&usb, "ble scan-results\r", "scan timed out");
     assert(cancellations == 1 && !leased);
+
+    set_error = ESP_ERR_NVS_REMOVE_FAILED;
+    command(&usb, "ble config 06:05:04:03:02:01 public\r", uncertain_save);
+    set_error = ESP_OK;
+    command(&usb, "ble status\r", initial_status);
+    board_gatt_control_poll();
+    assert(starts == 6);
+    board_gatt_control_init();
+    board_gatt_control_poll();
+    assert(starts == 6);
+    command(&usb, "ble status\r", "BLE stopped; retry on; 06:05:04:03:02:01 public; "
+            "service ffe0 TX ffe1 RX ffe2; TCP 2324\r\n");
+
     committed[committed_len - 1] |= 0x80; /* Corrupt persisted flags must fail closed on boot. */
     board_gatt_control_init();
     command(&usb, "ble status\r", "No BLE profile");

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "dx32_bridge.h"
 #include "gatt_tunnel.h"
+#include "tail_services.h"
 #include "dx32_fake_sdk.h"
 #include <assert.h>
 #include <errno.h>
@@ -28,8 +29,12 @@ static size_t output_len;
 static bool auto_respond, respond_to_barrier, stop_during_auth, fail_alarm_alloc = true;
 static unsigned resets, barriers;
 static bool generic;
+static uint32_t raw_binding;
+static uint32_t renew_during_auth;
 static const ble_uuid_any_t custom_service = {.u128 = {{BLE_UUID_TYPE_128},
     {0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xd6, 0x88, 0xc8, 0x49, 0x2b, 0x0a, 0x87, 0x4f, 0x9d, 0x3b}}};
+static const gatt_tunnel_config_t generic_profile = {.address = "C1:20:00:00:00:01", .random_address = true,
+    .service = "3b9d4f87-0a2b-49c8-88d6-112233445566", .tx = "fFa1", .rx = "ffA2", .port = 4324};
 
 static void drain(void)
 {
@@ -61,6 +66,7 @@ static void drain(void)
 void vTaskDelay(unsigned ticks) { now += (int64_t)ticks * 1000; drain(); }
 int64_t esp_timer_get_time(void) { return now; }
 uint32_t esp_random(void) { return 414213; }
+uint32_t tail_services_raw_generation(void) { return raw_binding; }
 int ble_console_radio_acquire(void)
 {
     if (!synced) return -EAGAIN;
@@ -119,6 +125,10 @@ int ble_gap_conn_find(uint16_t conn, struct ble_gap_conn_desc *desc)
     if (stop_during_auth) {
         stop_during_auth = false;
         dx32_bridge_stop_for(dx32_bridge_session());
+    }
+    if (renew_during_auth) {
+        raw_binding = renew_during_auth;
+        renew_during_auth = 0;
     }
     *desc = (struct ble_gap_conn_desc){link, actual, security};
     return 0;
@@ -594,14 +604,14 @@ static void replay_msh(int count, char **files)
     printf("DX32 MSH replay PASS: %d real UART captures through scripted GATT\n", count / 2);
 }
 
-static void connect_generic(const gatt_tunnel_config_t *config)
+static void begin_generic(const gatt_tunnel_config_t *config)
 {
     generic = true;
     svc.fn = NULL;
     chr.fn = NULL;
     dsc.fn = NULL;
     wr.fn = NULL;
-    assert(gatt_tunnel_start(config, 123) == 0);
+    assert(gatt_tunnel_start(config, raw_binding) == 0);
     drain();
     assert(requested.type == BLE_ADDR_RANDOM && requested.val[5] == 0xc1);
     dialing = false;
@@ -611,8 +621,18 @@ static void connect_generic(const gatt_tunnel_config_t *config)
     gap.fn(&event, gap.arg);
     drain();
     assert(!svc.fn && !dx32_bridge_ready());
-    event = (struct ble_gap_event){.type = BLE_GAP_EVENT_PASSKEY_ACTION, .passkey = {link, {BLE_SM_IOACT_DISP}}};
-    gap.fn(&event, gap.arg);
+}
+
+static void display_generic_passkey(void)
+{
+    struct ble_gap_event event = {.type = BLE_GAP_EVENT_PASSKEY_ACTION, .passkey = {link, {BLE_SM_IOACT_DISP}}};
+    assert(gap.fn(&event, gap.arg) == 0);
+}
+
+static void connect_generic(const gatt_tunnel_config_t *config)
+{
+    begin_generic(config);
+    display_generic_passkey();
     security = (struct ble_gap_sec_state){1, 1, 16};
     encryption_event(0);
     const struct ble_gatt_svc decoy = {1, 9, {.u16 = BLE_UUID16_INIT(0xffe0)}};
@@ -622,11 +642,25 @@ static void connect_generic(const gatt_tunnel_config_t *config)
     drain();
 }
 
+static void discover_generic_descriptors(void)
+{
+    characteristic(0xffa1, BLE_GATT_CHR_PROP_WRITE, 11, 12);
+    characteristic(0xffa2, BLE_GATT_CHR_PROP_NOTIFY, 13, 14);
+    characteristic(0xffe3, BLE_GATT_CHR_PROP_NOTIFY, 17, 18);
+    assert(chr.fn(link, &(struct ble_gatt_error){BLE_HS_EDONE, 0}, NULL, chr.arg) == 0);
+    drain();
+}
+
+static void subscribe_generic(void)
+{
+    discover_generic_descriptors();
+    subscribe();
+}
+
 static void generic_config(void)
 {
-    gatt_tunnel_config_t config = {.address = "C1:20:00:00:00:01", .random_address = true,
-        .service = "3b9d4f87-0a2b-49c8-88d6-112233445566", .tx = "fFa1", .rx = "ffA2",
-        .port = 4324};
+    gatt_tunnel_config_t config = generic_profile;
+    raw_binding = 123;
     assert(gatt_tunnel_validate(&config));
     strcpy(config.rx, "0000ffa1-0000-1000-8000-00805f9b34fb");
     assert(gatt_tunnel_validate(&config)); /* A characteristic may implement both roles. */
@@ -645,12 +679,7 @@ static void generic_config(void)
     assert(!dsc.fn && !dx32_bridge_ready() && !gatt_tunnel_port(dx32_bridge_session(), 123));
     disconnect_peer();
     connect_generic(&config);
-    characteristic(0xffa1, BLE_GATT_CHR_PROP_WRITE, 11, 12);
-    characteristic(0xffa2, BLE_GATT_CHR_PROP_NOTIFY, 13, 14);
-    characteristic(0xffe3, BLE_GATT_CHR_PROP_NOTIFY, 17, 18);
-    chr.fn(link, &(struct ble_gatt_error){BLE_HS_EDONE, 0}, NULL, chr.arg);
-    drain();
-    subscribe();
+    subscribe_generic();
     assert(!gatt_tunnel_port(dx32_bridge_session(), 123));
     ack(0);
     uintptr_t epoch = dx32_bridge_session();
@@ -677,6 +706,127 @@ static void generic_config(void)
     generic = false;
 }
 
+static void managed_upload_rechecks_binding_at_claim(void)
+{
+    raw_binding = 201;
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    ack(0);
+    const uintptr_t retired = dx32_bridge_session();
+    const uint8_t stale = 0x91, fresh = 0x27;
+    const unsigned writes = write_count, closes = terminates;
+    assert(retired && gatt_tunnel_tx_submit(retired, &stale, 1, 10) == 1);
+    raw_binding = 0; /* Withdraw after queueing, before the host sees the mailbox. */
+    drain();
+    assert(write_count == writes && !wr.fn && "revoked binding reached ATT");
+    assert(!dx32_bridge_session() && gatt_tunnel_tx_poll(retired) == -ENOTCONN);
+    assert(terminates == closes + 1);
+    disconnect_peer();
+
+    raw_binding = 202;
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    ack(0);
+    const uintptr_t next = dx32_bridge_session();
+    assert(next && next != retired && gatt_tunnel_tx_submit(retired, &stale, 1, 10) == -ENOTCONN);
+    output_len = 0;
+    assert(gatt_tunnel_tx_submit(next, &fresh, 1, 10) == 1);
+    drain();
+    assert(write_count == writes + 1 && output_len == 1 && output[0] == fresh);
+    ack(0);
+    assert(gatt_tunnel_tx_poll(next) == 1);
+
+    assert(gatt_tunnel_tx_submit(next, &stale, 1, 10) == 1);
+    renew_during_auth = 203; /* Replace the binding during the final BLE security lookup. */
+    drain();
+    assert(write_count == writes + 1 && !wr.fn && "nonmatching generation reached ATT");
+    assert(gatt_tunnel_tx_poll(next) == -ENOTCONN && terminates == closes + 2);
+    disconnect_peer();
+
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    ack(0);
+    const uintptr_t in_flight = dx32_bridge_session();
+    assert(in_flight && gatt_tunnel_tx_submit(in_flight, &fresh, 1, 10) == 1);
+    drain();
+    assert(write_count == writes + 2 && wr.fn && wr.handle == 12);
+    raw_binding = 0; /* The claimed Write Request cannot be recalled; discard its late ACK. */
+    ack(0);
+    assert(write_count == writes + 2 && gatt_tunnel_tx_poll(in_flight) == -ENOTCONN);
+    assert(terminates == closes + 3);
+    disconnect_peer();
+    generic = false;
+}
+
+static void managed_binding_loss_retires_pending_callbacks(void)
+{
+    raw_binding = 301;
+    begin_generic(&generic_profile);
+    unsigned pairs = injected, closes = terminates;
+    raw_binding = 0;
+    display_generic_passkey();
+    drain();
+    assert(injected == pairs && terminates == ++closes);
+    disconnect_peer();
+
+    raw_binding = 302;
+    begin_generic(&generic_profile);
+    display_generic_passkey();
+    assert(injected == ++pairs);
+    raw_binding = 303;
+    uint32_t passkey;
+    assert(!dx32_bridge_take_passkey(&passkey));
+    security = (struct ble_gap_sec_state){1, 1, 16};
+    encryption_event(0);
+    assert(!svc.fn && terminates == ++closes);
+    disconnect_peer();
+
+    connect_generic(&generic_profile);
+    discover_generic_descriptors();
+    descriptor(0, 15);
+    descriptor(BLE_HS_EDONE, 0);
+    renew_during_auth = 304;
+    drain();
+    assert(!wr.fn && terminates == ++closes && "revoked binding submitted CCCD");
+    disconnect_peer();
+
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    const uint8_t stale = 0x4a;
+    notify(gap.fn, gap.arg, 14, false, &stale, 1); /* Buffered before the CCCD response. */
+    raw_binding = 305;
+    ack(0);
+    assert(!dx32_bridge_session() && terminates == ++closes);
+    disconnect_peer();
+
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    ack(0);
+    uint8_t data;
+    const uintptr_t epoch = dx32_bridge_session();
+    assert(epoch && dx32_bridge_read_for(epoch, &data, 1, 0) == 0);
+    notify(gap.fn, gap.arg, 14, false, &stale, 1);
+    raw_binding = 0;
+    data = 0;
+    assert(dx32_bridge_read_for(epoch, &data, 1, 0) == -ENOTCONN && !data);
+    assert(!dx32_bridge_session());
+    drain();
+    assert(terminates == ++closes);
+    disconnect_peer();
+
+    raw_binding = 306;
+    connect_generic(&generic_profile);
+    subscribe_generic();
+    ack(0);
+    raw_binding = 0;
+    notify(gap.fn, gap.arg, 14, false, &stale, 1);
+    drain();
+    assert(terminates == ++closes);
+    assert(!dx32_bridge_ready() && dx32_bridge_read(&data, 1, 0) == -ENOTCONN);
+    disconnect_peer();
+    generic = false;
+}
+
 int main(int argc, char **argv)
 {
     address_lease_cancel();
@@ -688,6 +838,10 @@ int main(int argc, char **argv)
     puts("DX32 address, security, discovery, byte stream, pacing, teardown and epoch contract passed");
     generic_config();
     puts("Custom GATT UUID, authenticated admission, MTU and port contract passed");
+    managed_upload_rechecks_binding_at_claim();
+    puts("Managed GATT upload revocation at ATT claim and fresh epoch contract passed");
+    managed_binding_loss_retires_pending_callbacks();
+    puts("Managed GATT pairing, subscription and notifications cannot revive a revoked binding");
     if (argc > 1) replay_msh(argc - 1, argv + 1);
     return 0;
 }

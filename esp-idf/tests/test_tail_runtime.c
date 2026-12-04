@@ -43,6 +43,9 @@ static uint8_t binary[1373], notifications[1511];
 static uint8_t dx_input[sizeof(binary)];
 static size_t dx_used, dx_queued, rx_given, tcp_given;
 static unsigned blocked_sends, ack_wait;
+static int64_t upload_started, first_slice_completed, ack_at, last_ack_at;
+static bool peer_fin, peer_reset, block_upload;
+static unsigned fin_polls, blocked_submits, reset_peeks;
 
 static uintptr_t dx_session(void) { return armed ? ble_session : 0; }
 static uint16_t dx_port(uintptr_t session, uint32_t binding)
@@ -60,6 +63,7 @@ static int dx_read(uintptr_t session, uint8_t *out, size_t capacity, uint32_t ti
 {
     if (session != dx_session()) return -ENOTCONN;
     assert(armed && !timeout && capacity >= 113);
+    assert(!peer_fin && "no fresh BLE reads after TCP EOF");
     if (!data_available || rx_given == sizeof(notifications)) return 0;
     size_t n = sizeof(notifications) - rx_given;
     if (n > 113) n = 113;
@@ -71,21 +75,28 @@ static int dx_submit(uintptr_t session, const uint8_t *in, size_t len, uint32_t 
 {
     if (session != dx_session()) return -ENOTCONN;
     assert(phase != 10 && "old TCP socket must not send into replacement BLE session");
-    assert(armed && timeout > 0 && !dx_queued && dx_used + len <= sizeof(dx_input));
-    size_t n = len < 61 ? len : 61;
+    assert(armed && timeout > 0 && timeout <= 1000 && !dx_queued && dx_used + len <= sizeof(dx_input));
+    if (block_upload) { ++blocked_submits; return 0; }
+    const bool slow_upload = phase == 8 || phase == 9;
+    const size_t chunk = slow_upload ? 20 : 61;
+    const size_t n = len < chunk ? len : chunk;
     memcpy(dx_input + dx_used, in, n);
     dx_queued = n;
-    ack_wait = 1;
+    ack_wait = slow_upload ? 0 : 1;
+    ack_at = clock_us + (slow_upload ? INT64_C(200000) : 0);
     return n;
 }
 static int dx_poll(uintptr_t session)
 {
     if (session != dx_session()) return -ENOTCONN;
     assert(dx_queued);
+    if (clock_us < ack_at) return 0;
     if (ack_wait) { --ack_wait; return 0; }
     size_t n = dx_queued;
     dx_queued = 0;
     dx_used += n;
+    last_ack_at = clock_us;
+    if (dx_used == 512) first_slice_completed = clock_us;
     return n;
 }
 static const tail_services_raw_bridge_t hooks = {dx_session, dx_port, dx_stop, dx_read, dx_submit, dx_poll};
@@ -122,7 +133,7 @@ unsigned ulTaskNotifyTake(int clear, int wait)
         assert(http_listener < 0 && telnet_listener < 0); /* SO_BINDTODEVICE failed; no fallback. */
         reject_device = false;
     } else {
-        assert(phase == 20 && stops == 3 && !armed);
+        assert(phase == 34 && stops == 5 && !armed && !dx_queued);
         for (unsigned i = 0; i < next_fd; ++i) assert(!sockets[i].open);
         longjmp(finish, 1);
     }
@@ -211,9 +222,11 @@ ssize_t send(int fd, const void *bytes, size_t len, int flags)
     assert(ep->open && ep->nonblock && fd != rejected && flags == MSG_DONTWAIT);
     if (fd == raw_client) {
         if (phase == 17 || phase == 18) { errno = EAGAIN; return -1; }
-        assert(phase == 8 || phase == 9);
-        if (++blocked_sends % 3 == 1) { errno = EAGAIN; return -1; }
-        if (len > 17) len = 17;
+        assert(phase == 8 || phase == 9 || phase == 13 || phase == 21 || peer_fin);
+        if (!peer_fin) {
+            if ((phase == 8 || phase == 9) && ++blocked_sends % 3 == 1) { errno = EAGAIN; return -1; }
+            if (len > 17) len = 17;
+        }
     }
     assert(ep->used + len < sizeof(ep->output));
     memcpy(ep->output + ep->used, bytes, len);
@@ -225,12 +238,14 @@ ssize_t recv(int fd, void *bytes, size_t len, int flags)
     assert(sockets[fd].open && sockets[fd].nonblock);
     if (flags == (MSG_DONTWAIT | MSG_PEEK)) {
         assert(fd == raw_client && len == 1);
-        if (phase == 14) { assert(dx_queued); return 0; }
+        if (peer_reset) { ++reset_peeks; errno = ECONNRESET; return -1; }
+        if (peer_fin) return 0;
         errno = EAGAIN;
         return -1;
     }
     assert(flags == MSG_DONTWAIT);
     if (fd == raw_client) {
+        assert(!peer_fin && "TCP reads stop after EOF is observed by peek");
         if (phase == 10) {
             old_raw_listener = raw_listener;
             old_raw_client = raw_client;
@@ -239,9 +254,11 @@ ssize_t recv(int fd, void *bytes, size_t len, int flags)
             *(uint8_t *)bytes = 0xa5;
             return 1;
         }
-        assert((phase == 8 || phase == 9 || phase == 13) && tcp_given < sizeof(binary));
+        assert((phase == 8 || phase == 9 || phase == 13 || phase == 21 || phase == 30) &&
+               tcp_given < sizeof(binary));
         size_t n = sizeof(binary) - tcp_given;
-        if (n > 211) n = 211;
+        const size_t slice = phase == 8 && !tcp_given ? 512 : 211;
+        if (n > slice) n = slice;
         assert(n <= len);
         memcpy(bytes, binary + tcp_given, n);
         tcp_given += n;
@@ -303,12 +320,16 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         assert(raw_client >= 0 && !sockets[raw_client].used); /* no synthesized prompt */
         assert(FD_ISSET(raw_client, &watched));
         data_available = true;
+        upload_started = clock_us;
         FD_SET(raw_client, readable);
         FD_SET(raw_listener, readable); /* an allowed but busy second peer */
         return 2;
     case 9:
-        assert(!sockets[rejected].open && armed && !stops);
+        assert(!sockets[rejected].open);
+        assert(armed && !stops && "confirmed progress must keep a slow upload alive past 5 s");
         if (dx_used != sizeof(binary) || sockets[raw_client].used != sizeof(notifications)) {
+            clock_us += INT64_C(10000);
+            assert(clock_us - upload_started < INT64_C(20000000));
             int ready = 0;
             if (tcp_given < sizeof(binary) && FD_ISSET(raw_client, &watched)) {
                 FD_SET(raw_client, readable);
@@ -318,6 +339,7 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
             --phase;
             return ready;
         }
+        assert(first_slice_completed - upload_started > INT64_C(5000000));
         assert(!memcmp(dx_input, binary, sizeof(binary)));
         assert(!memcmp(sockets[raw_client].output, notifications, sizeof(notifications)));
         return 0;
@@ -334,14 +356,33 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         return 1;
     case 13:
         assert(sockets[raw_client].open && armed && !stops);
-        tcp_given = 0;
+        rx_given = tcp_given = 0;
         FD_SET(raw_client, readable);
         return 1;
     case 14:
-        assert(dx_queued && !dx_used); /* Upload waits for ATT; peer now closes. */
+        assert(dx_queued && !dx_used && tcp_given == 211);
+        assert(rx_given == 113 && sockets[raw_client].used == 17);
+        peer_fin = true; /* SHUT_WR with an ATT write pending and a partial TCP send. */
         return 0;
     case 15:
-        assert(!sockets[raw_client].open && !armed && stops == 1);
+        if (sockets[raw_client].open) {
+            assert(++fin_polls <= 20 && armed && !stops);
+            assert(!FD_ISSET(raw_client, &watched));
+            --phase;
+            if (dx_used == tcp_given && sockets[raw_client].used < 113) {
+                assert(FD_ISSET(raw_client, &writes));
+                FD_SET(raw_client, writable);
+                return 1;
+            }
+            return 0;
+        }
+        assert(dx_used == tcp_given && !memcmp(dx_input, binary, tcp_given) &&
+               "FIN must drain the entire buffered upload before closing the epoch");
+        assert(rx_given == 113 && sockets[raw_client].used == 113);
+        assert(!memcmp(sockets[raw_client].output, notifications, 113));
+        assert(!armed && stops == 1 && !dx_queued && !sockets[raw_listener].open);
+        assert(!tail_services_raw_listening());
+        peer_fin = false;
         ++ble_session;
         armed = true;
         raw_client = -1;
@@ -366,10 +407,76 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         raw_client = -1;
         return 0;
     case 20:
+        assert(sockets[raw_listener].open && armed && !dx_queued);
+        FD_SET(raw_listener, readable);
+        return 1;
+    case 21:
+        assert(sockets[raw_client].open && !sockets[raw_client].used && FD_ISSET(raw_client, &watched));
+        dx_used = rx_given = tcp_given = 0;
+        upload_started = clock_us;
+        FD_SET(raw_client, readable);
+        return 1;
+    case 22:
+        assert(dx_queued && !dx_used && sockets[raw_client].used > 0 && sockets[raw_client].used < 113);
+        peer_fin = true;
+        clock_us += INT64_C(200000);
+        return 0;
+    case 23:
+        block_upload = true; /* Confirm one ATT write, then reject new submissions without progress. */
+        return 0;
+    case 24:
+        assert(dx_used == 61 && !dx_queued && blocked_submits == 1);
+        assert(FD_ISSET(raw_client, &writes));
+        clock_us = upload_started + INT64_C(2000000); /* The queued download hits its own deadline. */
+        return 0;
+    case 25:
+        assert(sockets[raw_client].open && !FD_ISSET(raw_client, &writes));
+        clock_us = last_ack_at + INT64_C(4998000); /* Must outlive the original slice deadline. */
+        return 0;
+    case 26:
+        assert(sockets[raw_client].open && armed && stops == 2 && blocked_submits == 3);
+        clock_us = last_ack_at + INT64_C(5000000);
+        return 0;
+    case 27:
+        assert(!sockets[raw_client].open && !sockets[raw_listener].open && !armed && stops == 3);
+        assert(dx_used == 61 && !dx_queued && blocked_submits == 3 && !tail_services_raw_listening());
+        block_upload = peer_fin = data_available = false;
+        ++ble_session;
+        armed = true;
+        raw_client = -1;
+        return 0;
+    case 28:
+        FD_SET(raw_listener, readable);
+        return 1;
+    case 29:
+        assert(FD_ISSET(raw_client, &watched) && !sockets[raw_client].used);
+        return 0;
+    case 30:
+        dx_used = 0;
+        tcp_given = 700; /* New epoch receives a different range of bytes. */
+        FD_SET(raw_client, readable);
+        return 1;
+    case 31:
+        assert(dx_queued && !dx_used && !memcmp(dx_input, binary + 700, dx_queued));
+        peer_reset = true;
+        return 0;
+    case 32:
+        assert(reset_peeks == 1 && !sockets[raw_client].open && !sockets[raw_listener].open);
+        assert(!dx_used && !dx_queued && !armed && stops == 4 && !tail_services_raw_listening());
+        peer_reset = false;
+        ++ble_session;
+        armed = true;
+        raw_client = -1;
+        return 0;
+    case 33:
         assert(sockets[raw_listener].open && armed && tail_services_raw_generation());
+        FD_SET(raw_listener, readable);
+        return 1;
+    case 34:
         tail_services_update(0);
         assert(!tail_services_raw_generation());
         FD_SET(telnet_client, readable);
+        FD_SET(raw_client, readable); /* Revoked policy must not dispatch pending socket data. */
         return 1;
     default:
         assert(0);

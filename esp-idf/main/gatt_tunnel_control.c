@@ -56,7 +56,7 @@ static int reply(board_console_t *console, const char *line, int result)
     return board_console_write(console, line) && board_console_write(console, "\r\n") ? result : -EIO;
 }
 
-static bool save_profile(const gatt_tunnel_config_t *cfg, bool retry)
+static int save_profile(board_console_t *console, const gatt_tunnel_config_t *cfg, bool retry, const char *failure)
 {
     struct stored_profile record = {.port_hi = cfg->port >> 8, .port_lo = cfg->port,
         .flags = (cfg->random_address ? STORE_RANDOM : 0) | (retry ? STORE_RETRY : 0)};
@@ -65,10 +65,27 @@ static bool save_profile(const gatt_tunnel_config_t *cfg, bool retry)
     memcpy(record.tx, cfg->tx, sizeof(record.tx));
     memcpy(record.rx, cfg->rx, sizeof(record.rx));
     nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return false;
-    const bool ok = nvs_set_blob(nvs, NVS_KEY, &record, sizeof(record)) == ESP_OK && nvs_commit(nvs) == ESP_OK;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return reply(console, failure, -EIO);
+    const esp_err_t set_result = nvs_set_blob(nvs, NVS_KEY, &record, sizeof(record));
+    const bool saved = set_result == ESP_OK && nvs_commit(nvs) == ESP_OK;
     nvs_close(nvs);
-    return ok;
+    if (saved) return 0;
+
+    switch (set_result) {
+    case ESP_ERR_NVS_NOT_INITIALIZED:
+    case ESP_ERR_NVS_INVALID_HANDLE:
+    case ESP_ERR_NVS_READ_ONLY:
+    case ESP_ERR_NVS_INVALID_NAME:
+    case ESP_ERR_NVS_NOT_ENOUGH_SPACE:
+    case ESP_ERR_NVS_VALUE_TOO_LONG:
+        return reply(console, failure, -EIO);
+    default:
+        /* REMOVE_FAILED can leave the new blob visible after NVS reinit.
+         * Other storage errors, including a failed commit after a successful
+         * set, do not guarantee rollback either. */
+        return reply(console, "BLE save uncertain; running settings unchanged. "
+            "After reboot, run ble status before arming; new settings may have loaded", -EIO);
+    }
 }
 
 void board_gatt_control_init(void)
@@ -309,7 +326,8 @@ static int configure(board_console_t *console, size_t argc, char *const argv[])
         cfg.port = parse_port(argv[6]);
     }
     if (!gatt_tunnel_validate(&cfg)) return reply(console, "Invalid BLE address, UUID, or TCP port", -EINVAL);
-    if (!save_profile(&cfg, control.retry)) return reply(console, "Could not save BLE profile", -EIO);
+    const int result = save_profile(console, &cfg, control.retry, "Could not save BLE profile");
+    if (result) return result;
     control.config = cfg;
     control.saved = true;
     return reply(console, "BLE profile saved; run ble start to arm", 0);
@@ -343,7 +361,8 @@ int board_gatt_control_command(board_console_t *console, size_t argc, char *cons
         if (!control.saved) return reply(console, "Run ble config first", -ENOENT);
         if (control.enabled || gatt_tunnel_active()) return reply(console, "Run ble stop before changing retry", -EBUSY);
         const bool retry = !strcmp(argv[1], "on");
-        if (!save_profile(&control.config, retry)) return reply(console, "Could not save retry policy", -EIO);
+        const int result = save_profile(console, &control.config, retry, "Could not save retry policy");
+        if (result) return result;
         control.retry = retry;
         return reply(console, retry ? "Retry on; every BLE epoch still needs fresh pairing" : "Retry off", 0);
     }

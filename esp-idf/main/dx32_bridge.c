@@ -2,6 +2,7 @@
 #include "dx32_bridge.h"
 #include "gatt_tunnel.h"
 #include "ble_console.h"
+#include "tail_services.h"
 
 #include <errno.h>
 #include <string.h>
@@ -103,6 +104,16 @@ static void close_link(void)
     portEXIT_CRITICAL(&lock);
     host.phase = CLOSING;
     wake_host();
+}
+
+/* Host task only, outside the mailbox lock. Policy owns its own lock. */
+static bool check_host_binding_or_close(void)
+{
+    if (host.profile.legacy || tail_services_raw_generation() == host.profile.binding) {
+        return true;
+    }
+    close_link();
+    return false;
 }
 
 static bool authorized(void)
@@ -245,8 +256,11 @@ static int subscribe_result(uint16_t conn, const struct ble_gatt_error *error,
         return 0;
     }
     ble_npl_callout_stop(&timer);
-    host.phase = STREAM;
     const uint16_t mtu = host.profile.legacy ? 0 : ble_att_mtu(host.conn);
+    if (!check_host_binding_or_close()) {
+        return 0;
+    }
+    host.phase = STREAM;
     portENTER_CRITICAL(&lock);
     const size_t payload = mtu > 3 ? mtu - 3U : DEFAULT_ATT_PAYLOAD;
     io.tx_payload = payload < MAX_ATT_PAYLOAD ? payload : MAX_ATT_PAYLOAD;
@@ -258,6 +272,9 @@ static int subscribe_result(uint16_t conn, const struct ble_gatt_error *error,
 static void ack_write(bool success, bool paced)
 {
     int64_t now = esp_timer_get_time();
+    if (!check_host_binding_or_close()) {
+        return;
+    }
     portENTER_CRITICAL(&lock);
     bool late = now >= io.tx_deadline;
     if (success && !late && io.ready && io.tx_state == TX_PENDING) {
@@ -309,7 +326,7 @@ static void recv_notification(const struct ble_gap_event *event)
         close_link();
         return;
     }
-    if (!len) {
+    if (!check_host_binding_or_close() || !len) {
         return;
     }
     portENTER_CRITICAL(&lock);
@@ -347,6 +364,9 @@ static void pair_display(uint8_t action)
         return;
     }
     struct ble_sm_io key = {.action = BLE_SM_IOACT_DISP, .passkey = sample % PASSKEY_COUNT};
+    if (!check_host_binding_or_close()) {
+        return;
+    }
     if (ble_sm_inject_io(host.conn, &key)) {
         close_link();
         return;
@@ -414,7 +434,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (event->enc_change.conn_handle == host.conn && !host.allow_unsecured && host.phase != CLOSING) {
             if (event->enc_change.status || !authorized()) {
                 close_link();
-            } else if (host.phase == SECURING) {
+            } else if (host.phase == SECURING && check_host_binding_or_close()) {
                 portENTER_CRITICAL(&lock);
                 io.passkey_plus_one = 0;
                 portEXIT_CRITICAL(&lock);
@@ -485,12 +505,14 @@ static void process_write(void)
         close_link();
         return;
     }
-    /* This is the submission cutoff: stop may race an already claimed ATT
-     * operation, but a revoked mailbox cannot claim another operation. */
+    /* Explicit stop is linearized against this local mailbox check. */
+    now = esp_timer_get_time();
     portENTER_CRITICAL(&lock);
-    bool can_submit = io.ready && io.tx_state == TX_PENDING && esp_timer_get_time() < io.tx_deadline;
+    bool can_submit = io.ready && io.tx_state == TX_PENDING && now < io.tx_deadline;
     portEXIT_CRITICAL(&lock);
-    if (!can_submit) {
+    /* The last generation sample is the Tailnet cutoff, outside the mailbox
+     * lock. A later revocation does not recall a write claimed for submission. */
+    if (!can_submit || !check_host_binding_or_close()) {
         return;
     }
     void *arg = (void *)host.epoch;
@@ -556,6 +578,9 @@ static void run_host(struct ble_npl_event *event)
     }
     if (host.phase >= SERVICE && !authorized()) {
         close_link();
+        return;
+    }
+    if (!check_host_binding_or_close()) {
         return;
     }
     void *arg = (void *)host.epoch;
@@ -797,12 +822,23 @@ bool dx32_bridge_active(void)
     return active;
 }
 
+/* Application callers check a snapshot, then stop only that epoch. */
+static bool check_session_binding_or_stop(uintptr_t session, uint32_t binding)
+{
+    if (!binding || tail_services_raw_generation() == binding) {
+        return true;
+    }
+    dx32_bridge_stop_for(session);
+    return false;
+}
+
 uintptr_t dx32_bridge_session(void)
 {
     portENTER_CRITICAL(&lock);
-    uintptr_t session = io.ready ? io.epoch : 0;
+    const uintptr_t session = io.ready ? io.epoch : 0;
+    const uint32_t binding = io.profile.binding;
     portEXIT_CRITICAL(&lock);
-    return session;
+    return session && check_session_binding_or_stop(session, binding) ? session : 0;
 }
 
 bool dx32_bridge_ready(void)
@@ -840,12 +876,14 @@ bool dx32_bridge_take_passkey(uint32_t *passkey)
     }
     portENTER_CRITICAL(&lock);
     uint32_t pending = io.passkey_plus_one;
+    const uint32_t binding = io.profile.binding; /* Legacy attempts have no Tailnet binding. */
     io.passkey_plus_one = 0;
     portEXIT_CRITICAL(&lock);
-    if (pending) {
-        *passkey = pending - 1;
+    if (!pending || (binding && binding != tail_services_raw_generation())) {
+        return false;
     }
-    return pending != 0;
+    *passkey = pending - 1;
+    return true;
 }
 
 static int64_t io_deadline(uint32_t timeout_ms)
@@ -859,8 +897,16 @@ int dx32_bridge_read_for(uintptr_t session, uint8_t *data, size_t len, uint32_t 
         return len ? -EINVAL : 0;
     }
     int64_t deadline = io_deadline(timeout_ms);
-    portENTER_CRITICAL(&lock);
     for (;;) {
+        portENTER_CRITICAL(&lock);
+        if (io.ready && io.epoch == session && io.profile.binding) {
+            const uint32_t binding = io.profile.binding;
+            portEXIT_CRITICAL(&lock);
+            if (!check_session_binding_or_stop(session, binding)) {
+                return -ENOTCONN;
+            }
+            portENTER_CRITICAL(&lock);
+        }
         if (!io.ready || io.epoch != session) {
             portEXIT_CRITICAL(&lock);
             return -ENOTCONN;
@@ -882,7 +928,6 @@ int dx32_bridge_read_for(uintptr_t session, uint8_t *data, size_t len, uint32_t 
             return 0;
         }
         vTaskDelay(1);
-        portENTER_CRITICAL(&lock);
     }
 }
 
