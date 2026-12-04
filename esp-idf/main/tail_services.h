@@ -13,7 +13,7 @@
  * pending, or a negative error. Stop revokes the token without waiting. */
 typedef struct {
     uintptr_t (*session)(void);
-    uint16_t (*port)(uintptr_t session);
+    uint16_t (*port)(uintptr_t session, uint32_t binding);
     void (*stop)(uintptr_t session);
     int (*read)(uintptr_t session, uint8_t *data, size_t size, uint32_t timeout_ms);
     int (*submit)(uintptr_t session, const uint8_t *data, size_t size, uint32_t timeout_ms);
@@ -25,6 +25,7 @@ void tail_services_set_raw_bridge(const tail_services_raw_bridge_t *bridge);
 /* Current admitted WireGuard service generation, or zero while unavailable.
  * Used by the local tunnel manager to invalidate in-progress BLE setup. */
 uint32_t tail_services_raw_generation(void);
+uint16_t tail_services_raw_listening(void);
 
 /* RAM-only, one Tailnet IPv4 in host byte order. 0 revokes access. */
 void tail_services_configure(uint32_t allowed_peer_host_ip);

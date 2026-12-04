@@ -18,14 +18,16 @@ typedef struct {
     bool random_address;
 } gatt_tunnel_config_t;
 
-/* Strict UUID text: 4 or 8 hex digits or canonical 8-4-4-4-12. The
- * configured characteristics may not alias one another. Port 23 and 80
- * are reserved for the native Tailnet services. */
+/* Strict UUID text: 4 or 8 hex digits or canonical 8-4-4-4-12. A shared
+ * TX/RX UUID needs both properties. Ports 23 and 80 remain reserved. */
 bool gatt_tunnel_validate(const gatt_tunnel_config_t *config);
 /* Begin one authenticated attempt. No fallback to an unauthenticated link. */
-int gatt_tunnel_start(const gatt_tunnel_config_t *config);
+int gatt_tunnel_start(const gatt_tunnel_config_t *config, uint32_t binding);
+bool gatt_tunnel_active(void); /* Managed attempts only, including teardown. */
+bool gatt_tunnel_ready_for(uint32_t binding);
+void gatt_tunnel_stop(void);
 /* Port of the captured, ready BLE epoch; zero on stale or closed epochs. */
-uint16_t gatt_tunnel_port(uintptr_t session);
+uint16_t gatt_tunnel_port(uintptr_t session, uint32_t binding);
 
 /* Submit at most one ATT prefix, then poll it to completion before submitting
  * another. Zero means would-block/pending; negative means close, never retry

@@ -60,6 +60,7 @@ typedef struct {
     void (*ble_arm)(void *ctx, board_console_t *console);
     /* Optional status-returning variant, preferred when set. */
     int (*ble_arm_result)(void *ctx, board_console_t *console);
+    int (*gatt_command)(board_console_t *console, size_t argc, char *const argv[]);
     int (*network_command)(void *ctx, const board_net_request_t *request,
                            board_net_line_fn emit, void *emit_ctx);
 } board_console_hooks_t;

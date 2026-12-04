@@ -46,6 +46,7 @@ struct ble_npl_eventq *nimble_port_get_dflt_eventq(void);
 typedef struct { uint8_t type, val[6]; } ble_addr_t;
 typedef struct { uint8_t type; } ble_uuid_t;
 typedef struct { ble_uuid_t u; uint16_t value; } ble_uuid16_t;
+#define BLE_UUID_TYPE_16 16
 #define BLE_UUID_TYPE_128 128
 typedef struct { ble_uuid_t u; uint8_t value[16]; } ble_uuid128_t;
 typedef union { ble_uuid_t u; ble_uuid16_t u16; ble_uuid128_t u128; } ble_uuid_any_t;
@@ -58,6 +59,7 @@ int os_mbuf_copydata(const struct os_mbuf *, int, int, void *);
 struct ble_hs_cfg { unsigned sm_sc, sm_sc_only, sm_mitm; };
 extern struct ble_hs_cfg ble_hs_cfg;
 struct ble_gap_sec_state { unsigned encrypted, authenticated, key_size; };
+struct ble_gap_disc_params { unsigned passive, filter_duplicates; };
 struct ble_gap_conn_desc {
     uint16_t conn_handle;
     ble_addr_t peer_ota_addr;
@@ -66,6 +68,8 @@ struct ble_gap_conn_desc {
 struct ble_gap_event {
     int type;
     union {
+        struct { ble_addr_t addr; int8_t rssi; } disc;
+        struct { int reason; } disc_complete;
         struct { int status; uint16_t conn_handle; } connect, term_failure, enc_change;
         struct { struct ble_gap_conn_desc conn; } disconnect;
         struct { uint16_t conn_handle; } repeat_pairing;
@@ -77,7 +81,7 @@ struct ble_gap_event {
 enum {
     BLE_GAP_EVENT_CONNECT, BLE_GAP_EVENT_DISCONNECT, BLE_GAP_EVENT_TERM_FAILURE,
     BLE_GAP_EVENT_REPEAT_PAIRING, BLE_GAP_EVENT_PASSKEY_ACTION, BLE_GAP_EVENT_ENC_CHANGE,
-    BLE_GAP_EVENT_NOTIFY_RX, BLE_GAP_EVENT_AUTHORIZE,
+    BLE_GAP_EVENT_NOTIFY_RX, BLE_GAP_EVENT_AUTHORIZE, BLE_GAP_EVENT_DISC, BLE_GAP_EVENT_DISC_COMPLETE,
 };
 typedef int ble_gap_event_fn(struct ble_gap_event *, void *);
 struct ble_gap_conn_params;
@@ -91,6 +95,9 @@ int ble_gap_conn_cancel(void);
 int ble_gap_conn_find(uint16_t, struct ble_gap_conn_desc *);
 int ble_gap_terminate(uint16_t, uint8_t);
 int ble_gap_security_initiate(uint16_t);
+int ble_gap_disc(uint8_t, int32_t, const struct ble_gap_disc_params *, ble_gap_event_fn *, void *);
+int ble_gap_disc_active(void);
+int ble_gap_disc_cancel(void);
 int ble_sm_inject_io(uint16_t, struct ble_sm_io *);
 int ble_store_clear(void);
 
@@ -108,6 +115,7 @@ typedef int ble_gatt_attr_fn(uint16_t, const struct ble_gatt_error *, struct ble
 typedef int ble_gatt_mtu_fn(uint16_t, const struct ble_gatt_error *, uint16_t, void *);
 int ble_gattc_exchange_mtu(uint16_t, ble_gatt_mtu_fn *, void *);
 uint16_t ble_att_mtu(uint16_t);
+int ble_gattc_disc_all_svcs(uint16_t, ble_gatt_disc_svc_fn *, void *);
 int ble_gattc_disc_svc_by_uuid(uint16_t, const ble_uuid_t *, ble_gatt_disc_svc_fn *, void *);
 int ble_gattc_disc_all_chrs(uint16_t, uint16_t, uint16_t, ble_gatt_chr_fn *, void *);
 int ble_gattc_disc_all_dscs(uint16_t, uint16_t, uint16_t, ble_gatt_dsc_fn *, void *);

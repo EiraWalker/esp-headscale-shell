@@ -158,8 +158,14 @@ int ble_gattc_exchange_mtu(uint16_t conn, ble_gatt_mtu_fn *cb, void *arg)
 }
 int ble_gattc_disc_svc_by_uuid(uint16_t conn, const ble_uuid_t *uuid, ble_gatt_disc_svc_fn *fn, void *arg)
 {
-    assert(conn == link && !ble_uuid_cmp(uuid, generic ? &custom_service.u :
-           &(ble_uuid16_t)BLE_UUID16_INIT(0xffe0).u));
+    assert(conn == link && !generic && !ble_uuid_cmp(uuid, &(ble_uuid16_t)BLE_UUID16_INIT(0xffe0).u));
+    svc.fn = fn;
+    svc.arg = arg;
+    return 0;
+}
+int ble_gattc_disc_all_svcs(uint16_t conn, ble_gatt_disc_svc_fn *fn, void *arg)
+{
+    assert(conn == link && generic);
     svc.fn = fn;
     svc.arg = arg;
     return 0;
@@ -595,22 +601,22 @@ static void generic_config(void)
         .port = 4324};
     assert(gatt_tunnel_validate(&config));
     strcpy(config.rx, "0000ffa1-0000-1000-8000-00805f9b34fb");
-    assert(!gatt_tunnel_validate(&config));
+    assert(gatt_tunnel_validate(&config)); /* A characteristic may implement both roles. */
     strcpy(config.rx, "gg01");
     assert(!gatt_tunnel_validate(&config));
     strcpy(config.rx, "0000ffa2-0000-1000-8000-00805f9b34fb");
     assert(gatt_tunnel_validate(&config));
     config.port = 80;
     assert(!gatt_tunnel_validate(&config));
-    assert(gatt_tunnel_start(&config) == -EINVAL);
-    assert(!gatt_tunnel_port(0));
+    assert(gatt_tunnel_start(&config, 123) == -EINVAL);
+    assert(!gatt_tunnel_port(0, 123));
     config.port = 4324;
     generic = true;
     svc.fn = NULL;
     chr.fn = NULL;
     dsc.fn = NULL;
     wr.fn = NULL;
-    assert(gatt_tunnel_start(&config) == 0);
+    assert(gatt_tunnel_start(&config, 123) == 0);
     drain();
     assert(requested.type == BLE_ADDR_RANDOM && requested.val[5] == 0xc1);
     dialing = false;
@@ -624,6 +630,8 @@ static void generic_config(void)
     gap.fn(&event, gap.arg);
     security = (struct ble_gap_sec_state){1, 1, 16};
     encryption_event(0);
+    const struct ble_gatt_svc decoy = {1, 9, {.u16 = BLE_UUID16_INIT(0xffe0)}};
+    svc.fn(link, &(struct ble_gatt_error){0}, &decoy, svc.arg);
     service(0, 10, 19);
     service(BLE_HS_EDONE, 0, 0);
     drain();
@@ -633,10 +641,10 @@ static void generic_config(void)
     chr.fn(link, &(struct ble_gatt_error){BLE_HS_EDONE, 0}, NULL, chr.arg);
     drain();
     subscribe();
-    assert(!gatt_tunnel_port(dx32_bridge_session()));
+    assert(!gatt_tunnel_port(dx32_bridge_session(), 123));
     ack(0);
     uintptr_t epoch = dx32_bridge_session();
-    assert(epoch && gatt_tunnel_port(epoch) == 4324);
+    assert(epoch && gatt_tunnel_port(epoch, 123) == 4324 && !gatt_tunnel_port(epoch, 124));
     uint8_t tx[256], rx[256];
     for (size_t i = 0; i < sizeof(tx); ++i) tx[i] = (uint8_t)i;
     auto_respond = true;
@@ -651,7 +659,7 @@ static void generic_config(void)
     assert(output_len == sizeof(tx) && !memcmp(output, tx, sizeof(tx)));
     auto_respond = false;
     disconnect_peer();
-    assert(!gatt_tunnel_port(epoch));
+    assert(!gatt_tunnel_port(epoch, 123));
     generic = false;
 }
 

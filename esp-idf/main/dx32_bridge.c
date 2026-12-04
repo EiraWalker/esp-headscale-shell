@@ -34,9 +34,13 @@ _Static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS == 1, "GATT tunnel shares one BL
 #define RX_CAP 2048U
 #define PASSKEY_COUNT 1000000U
 
+static const uint8_t bluetooth_base[16] = {0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
+                                           0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
 struct gatt_profile {
     ble_uuid_any_t service, tx, rx;
     uint16_t port;
+    uint32_t binding;
     bool legacy;
 };
 static const ble_uuid16_t cccd_uuid = BLE_UUID16_INIT(0x2902);
@@ -129,14 +133,28 @@ static void next_phase(enum phase phase)
     wake_host();
 }
 
+/* ATT peers may encode a Bluetooth-base UUID in either width. */
+static bool uuid_matches(const ble_uuid_any_t *found, const ble_uuid_any_t *wanted)
+{
+    if (found->u.type == BLE_UUID_TYPE_128 && wanted->u.type == BLE_UUID_TYPE_16) {
+        const uint8_t *bytes = found->u128.value;
+        return !memcmp(bytes, bluetooth_base, 12) && !bytes[14] && !bytes[15] &&
+               (bytes[12] | (uint16_t)bytes[13] << 8) == wanted->u16.value;
+    }
+    return !ble_uuid_cmp(&found->u, &wanted->u);
+}
+
 static int service_result(uint16_t conn, const struct ble_gatt_error *error,
                           const struct ble_gatt_svc *svc, void *arg)
 {
     if (!callback_current(conn, arg, SERVICE)) {
         return 0;
     }
+    if (!error->status && svc && !uuid_matches(&svc->uuid, &host.profile.service) && !host.profile.legacy) {
+        return 0; /* Generic discovery enumerates services of both UUID widths. */
+    }
     if (!error->status && svc && !host.start && svc->start_handle &&
-        svc->start_handle < svc->end_handle && !ble_uuid_cmp(&svc->uuid.u, &host.profile.service.u)) {
+        svc->start_handle < svc->end_handle && uuid_matches(&svc->uuid, &host.profile.service)) {
         host.start = svc->start_handle;
         host.end = svc->end_handle;
     } else if (error->status == BLE_HS_EDONE && host.start) {
@@ -170,15 +188,17 @@ static int char_result(uint16_t conn, const struct ble_gatt_error *error,
     if (host.module_tx && host.tx_desc_end == host.end) {
         host.tx_desc_end = chr->def_handle - 1;
     }
-    if (!ble_uuid_cmp(&chr->uuid.u, &host.profile.tx.u)) {
+    if (uuid_matches(&chr->uuid, &host.profile.tx)) {
         if (host.module_rx || !(chr->properties & (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP))) {
             close_link();
+            return 0;
         } else {
             host.write_decl = chr->def_handle;
             host.module_rx = chr->val_handle;
             host.with_response = (chr->properties & BLE_GATT_CHR_PROP_WRITE) != 0;
         }
-    } else if (!ble_uuid_cmp(&chr->uuid.u, &host.profile.rx.u)) {
+    }
+    if (uuid_matches(&chr->uuid, &host.profile.rx)) {
         if (host.module_tx || !(chr->properties & BLE_GATT_CHR_PROP_NOTIFY)) {
             close_link();
         } else {
@@ -576,7 +596,8 @@ static void run_host(struct ble_npl_event *event)
         }
         break;
     case SERVICE:
-        rc = ble_gattc_disc_svc_by_uuid(host.conn, &host.profile.service.u, service_result, arg);
+        rc = host.profile.legacy ? ble_gattc_disc_svc_by_uuid(host.conn, &host.profile.service.u, service_result, arg) :
+                                    ble_gattc_disc_all_svcs(host.conn, service_result, arg);
         break;
     case CHARS:
         rc = ble_gattc_disc_all_chrs(host.conn, host.start, host.end, char_result, arg);
@@ -640,11 +661,9 @@ static bool parse_peer(const char *addr, bool random, ble_addr_t *peer)
 static bool parse_uuid(const char *text, ble_uuid_any_t *out)
 {
     const size_t n = bounded_length(text, GATT_TUNNEL_UUID_TEXT_SIZE);
-    const uint8_t base[16] = {0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
-                              0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     uint8_t bytes[16];
     if (n == 4 || n == 8) {
-        memcpy(bytes, base, sizeof(bytes));
+        memcpy(bytes, bluetooth_base, sizeof(bytes));
         for (size_t i = 0; i < n; i += 2) {
             int hi = hex_nibble(text[i]), lo = hex_nibble(text[i + 1]);
             if (hi < 0 || lo < 0) return false;
@@ -662,7 +681,7 @@ static bool parse_uuid(const char *text, ble_uuid_any_t *out)
     } else {
         return false;
     }
-    if (!memcmp(bytes, base, 12) && !bytes[14] && !bytes[15]) {
+    if (!memcmp(bytes, bluetooth_base, 12) && !bytes[14] && !bytes[15]) {
         out->u16 = (ble_uuid16_t)BLE_UUID16_INIT(bytes[12] | (uint16_t)bytes[13] << 8);
     } else {
         out->u128.u.type = BLE_UUID_TYPE_128;
@@ -676,7 +695,7 @@ static bool parse_config(const gatt_tunnel_config_t *config, ble_addr_t *peer, s
     if (!config || !config->port || config->port == 23 || config->port == 80 ||
         !parse_peer(config->address, config->random_address, peer) ||
         !parse_uuid(config->service, &profile->service) || !parse_uuid(config->tx, &profile->tx) ||
-        !parse_uuid(config->rx, &profile->rx) || !ble_uuid_cmp(&profile->tx.u, &profile->rx.u)) {
+        !parse_uuid(config->rx, &profile->rx)) {
         return false;
     }
     profile->port = config->port;
@@ -720,17 +739,19 @@ static int start_profile(ble_addr_t peer, const struct gatt_profile *profile, bo
     return 0;
 }
 
-int gatt_tunnel_start(const gatt_tunnel_config_t *config)
+int gatt_tunnel_start(const gatt_tunnel_config_t *config, uint32_t binding)
 {
+    if (!binding) return -EINVAL;
     ble_addr_t peer;
-    struct gatt_profile profile = {0};
+    struct gatt_profile profile = {.binding = binding};
     return parse_config(config, &peer, &profile) ? start_profile(peer, &profile, false) : -EINVAL;
 }
 
-uint16_t gatt_tunnel_port(uintptr_t session)
+uint16_t gatt_tunnel_port(uintptr_t session, uint32_t binding)
 {
     portENTER_CRITICAL(&lock);
-    uint16_t port = io.ready && io.epoch == session ? io.profile.port : 0;
+    uint16_t port = io.ready && io.epoch == session && binding &&
+                    (io.profile.legacy || io.profile.binding == binding) ? io.profile.port : 0;
     portEXIT_CRITICAL(&lock);
     return port;
 }
@@ -744,6 +765,31 @@ int dx32_bridge_start(const char *addr, bool random, bool allow_unsecured)
     };
     ble_addr_t peer;
     return parse_peer(addr, random, &peer) ? start_profile(peer, &profile, allow_unsecured) : -EINVAL;
+}
+
+bool gatt_tunnel_active(void)
+{
+    portENTER_CRITICAL(&lock);
+    const bool active = io.active && !io.profile.legacy;
+    portEXIT_CRITICAL(&lock);
+    return active;
+}
+
+bool gatt_tunnel_ready_for(uint32_t binding)
+{
+    portENTER_CRITICAL(&lock);
+    const bool ready = io.ready && !io.profile.legacy && io.profile.binding == binding;
+    portEXIT_CRITICAL(&lock);
+    return ready;
+}
+
+void gatt_tunnel_stop(void)
+{
+    portENTER_CRITICAL(&lock);
+    const bool stop = io.active && !io.profile.legacy;
+    if (stop) revoke_locked();
+    portEXIT_CRITICAL(&lock);
+    if (stop) wake_host();
 }
 
 bool dx32_bridge_active(void)

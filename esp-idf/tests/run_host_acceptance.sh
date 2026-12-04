@@ -24,3 +24,4 @@ compile_run tail-protocol tests/test_tail_services.c main/board_console.c
 "$PYTHON" -B tests/test_tail_runtime.py --scratch "$TMP"
 "$PYTHON" -B tests/ble_contract.py
 "$PYTHON" -B tests/dx32_contract.py
+"$PYTHON" -B tests/test_gatt_control.py --scratch "$TMP"

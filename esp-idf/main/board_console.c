@@ -108,6 +108,14 @@ static const command_t *find_command(const char *word, size_t len)
     return NULL;
 }
 
+static bool has_gatt_control(const board_console_t *console)
+{
+    return (console->flags & BOARD_CONSOLE_PHYSICAL_USB) && console->hooks && console->hooks->gatt_command;
+}
+
+static const char *const gatt_verbs[] = {"config", "help", "reconnect", "retry", "scan", "scan-results",
+                                         "start", "status", "stop"};
+
 static bool word_is(const char *word, size_t len, const char *expected)
 {
     return strlen(expected) == len && memcmp(word, expected, len) == 0;
@@ -548,7 +556,7 @@ bool board_console_poll(board_console_t *c)
 
 static int execute(board_console_t *console, char *line, bool legacy_mode)
 {
-    char *argv[4];
+    char *argv[9];
     bool has_control = false;
     if (!*skip_spaces(line)) {
         return console->last_result;
@@ -560,7 +568,8 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
     }
     if (argc == 1 && strcmp(argv[0], "help") == 0) {
         if (!legacy_mode) {
-            reply(console, "Commands: ", is_admin(console) ?
+            reply(console, "Commands: ", has_gatt_control(console) ?
+                  "ble, board, clear, headscale, help, history, resize, retval, wifi" : is_admin(console) ?
                   "board, clear, headscale, help, history, resize, retval, wifi" :
                   "board, clear, help, history, resize, retval");
         }
@@ -585,6 +594,21 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
             reply(console, "", value);
             return 0;
         }
+    }
+    if (strcmp(argv[0], "ble") == 0) {
+        if (legacy_mode || !has_gatt_control(console)) {
+            reply(console, "", "BLE tunnel control requires physical USB");
+            return -EPERM;
+        }
+        if (has_control) {
+            reply(console, "", invalid);
+            return -EINVAL;
+        }
+        return console->hooks->gatt_command(console, argc - 1, argv + 1);
+    }
+    if (argc > 4) {
+        reply(console, "", invalid);
+        return -EINVAL;
     }
     if (strcmp(argv[0], "wifi") == 0 || strcmp(argv[0], "headscale") == 0) {
         return network_group(console, argc, argv, has_control, legacy_mode);
@@ -971,7 +995,7 @@ static void show_history(board_console_t *console)
 }
 
 static const char *const roots[] = {
-    "board", "clear", "headscale", "help", "history", "resize", "retval", "wifi"
+    "ble", "board", "clear", "headscale", "help", "history", "resize", "retval", "wifi"
 };
 
 static void complete(board_console_t *console)
@@ -984,7 +1008,7 @@ static void complete(board_console_t *console)
     while (start < console->cursor && console->line[start] == ' ') {
         ++start;
     }
-    enum { ROOT, BOARD, WIFI, HEADSCALE } group = ROOT;
+    enum { ROOT, BOARD, WIFI, HEADSCALE, GATT } group = ROOT;
     size_t word_end = start;
     while (word_end < console->cursor && console->line[word_end] != ' ') {
         ++word_end;
@@ -995,6 +1019,7 @@ static void complete(board_console_t *console)
         if (word_is(word, len, "board")) group = BOARD;
         else if (word_is(word, len, "wifi")) group = WIFI;
         else if (word_is(word, len, "headscale")) group = HEADSCALE;
+        else if (word_is(word, len, "ble") && has_gatt_control(console)) group = GATT;
         else return;
         if ((group == WIFI || group == HEADSCALE) && !is_admin(console)) return;
         start = word_end;
@@ -1005,19 +1030,23 @@ static void complete(board_console_t *console)
 
     const size_t wifi_count = sizeof(wifi_commands) / sizeof(wifi_commands[0]);
     const size_t head_count = sizeof(head_commands) / sizeof(head_commands[0]);
-    const size_t total = group == BOARD ? COMMAND_COUNT :
+    const size_t gatt_count = sizeof(gatt_verbs) / sizeof(gatt_verbs[0]);
+    const size_t total = group == GATT ? gatt_count : group == BOARD ? COMMAND_COUNT :
                          group == WIFI ? wifi_count + 1 :
                          group == HEADSCALE ? head_count + 1 :
                          sizeof(roots) / sizeof(roots[0]);
     /* The sum is a compile-time upper bound for every candidate group. */
     const char *matches[COMMAND_COUNT + sizeof(roots) / sizeof(roots[0]) +
                         sizeof(wifi_commands) / sizeof(wifi_commands[0]) +
-                        sizeof(head_commands) / sizeof(head_commands[0]) + 1];
+                        sizeof(head_commands) / sizeof(head_commands[0]) +
+                        sizeof(gatt_verbs) / sizeof(gatt_verbs[0]) + 1];
     size_t count = 0;
     const size_t prefix = console->cursor - start;
     for (size_t i = 0; i < total; ++i) {
         const char *name;
-        if (group == BOARD) {
+        if (group == GATT) {
+            name = gatt_verbs[i];
+        } else if (group == BOARD) {
             if (commands[i].admin_only && !is_admin(console)) continue;
             name = commands[i].name;
         } else if (group == WIFI) {
@@ -1026,6 +1055,7 @@ static void complete(board_console_t *console)
             name = i == head_count ? "help" : head_commands[i].verb;
         } else {
             name = roots[i];
+            if (strcmp(name, "ble") == 0 && !has_gatt_control(console)) continue;
             if (!is_admin(console) &&
                 (strcmp(name, "wifi") == 0 || strcmp(name, "headscale") == 0)) continue;
         }

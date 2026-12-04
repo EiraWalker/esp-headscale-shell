@@ -45,7 +45,10 @@ static size_t dx_used, dx_queued, rx_given, tcp_given;
 static unsigned blocked_sends, ack_wait;
 
 static uintptr_t dx_session(void) { return armed ? ble_session : 0; }
-static uint16_t dx_port(uintptr_t session) { return session == dx_session() ? 4324 : 0; }
+static uint16_t dx_port(uintptr_t session, uint32_t binding)
+{
+    return session == dx_session() && binding == tail_services_raw_generation() ? 4324 : 0;
+}
 static void dx_stop(uintptr_t session)
 {
     if (session != dx_session()) return;
@@ -118,7 +121,7 @@ unsigned ulTaskNotifyTake(int clear, int wait)
         assert(http_listener < 0 && telnet_listener < 0); /* SO_BINDTODEVICE failed; no fallback. */
         reject_device = false;
     } else {
-        assert(phase == 15 && stops == 2 && !armed);
+        assert(phase == 19 && stops == 3 && !armed);
         for (unsigned i = 0; i < next_fd; ++i) assert(!sockets[i].open);
         longjmp(finish, 1);
     }
@@ -206,6 +209,7 @@ ssize_t send(int fd, const void *bytes, size_t len, int flags)
     struct endpoint *ep = &sockets[fd];
     assert(ep->open && ep->nonblock && fd != rejected && flags == MSG_DONTWAIT);
     if (fd == raw_client) {
+        if (phase == 16 || phase == 17) { errno = EAGAIN; return -1; }
         assert(phase == 8 || phase == 9);
         if (++blocked_sends % 3 == 1) { errno = EAGAIN; return -1; }
         if (len > 17) len = 17;
@@ -332,6 +336,25 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         raw_client = -1;
         return 0;
     case 15:
+        assert(sockets[raw_listener].open && armed && tail_services_raw_listening() == 4324);
+        FD_SET(raw_listener, readable);
+        return 1;
+    case 16:
+        assert(sockets[raw_client].open && !sockets[raw_client].used);
+        rx_given = 0;
+        return 0;
+    case 17:
+        assert(rx_given == 113 && FD_ISSET(raw_client, &writes));
+        clock_us += RAW_SOCKET_TIMEOUT_US;
+        return 0;
+    case 18:
+        assert(!sockets[raw_client].open && !sockets[raw_client].used && !armed && stops == 2);
+        assert(!tail_services_raw_listening());
+        ++ble_session;
+        armed = true;
+        raw_client = -1;
+        return 0;
+    case 19:
         assert(sockets[raw_listener].open && armed && tail_services_raw_generation());
         tail_services_update(0);
         assert(!tail_services_raw_generation());

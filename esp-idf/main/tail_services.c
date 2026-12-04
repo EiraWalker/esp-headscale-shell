@@ -452,6 +452,7 @@ struct raw_stream {
     struct service_client io;
     const tail_services_raw_bridge_t *bridge;
     uintptr_t session;
+    uint32_t binding;
     int64_t retry_after, send_deadline, upload_deadline;
     uint8_t upload[RAW_CHUNK], download[RAW_CHUNK];
     size_t up_offset, up_len, submitted, down_offset, down_len;
@@ -462,6 +463,7 @@ static struct service_policy policy;
 static TaskHandle_t worker;
 static bool worker_starting;
 static uint32_t bound_generation, bound_policy, next_bound_generation;
+static uint16_t listening_port;
 
 static uint32_t tail_ip_or_zero(uint32_t ip)
 {
@@ -487,6 +489,21 @@ uint32_t tail_services_raw_generation(void)
     const uint32_t generation = bound_policy == policy.generation ? bound_generation : 0;
     portEXIT_CRITICAL(&policy_lock);
     return generation;
+}
+
+uint16_t tail_services_raw_listening(void)
+{
+    portENTER_CRITICAL(&policy_lock);
+    const uint16_t port = bound_generation && bound_policy == policy.generation ? listening_port : 0;
+    portEXIT_CRITICAL(&policy_lock);
+    return port;
+}
+
+static void publish_listening_port(uint16_t port)
+{
+    portENTER_CRITICAL(&policy_lock);
+    listening_port = port;
+    portEXIT_CRITICAL(&policy_lock);
 }
 
 static void publish_bound_generation(uint32_t policy_generation)
@@ -693,11 +710,13 @@ static int accept_peer(int listener, const struct service_policy *p, bool busy)
 
 static void close_raw(struct raw_stream *raw)
 {
+    if (raw->listener >= 0) publish_listening_port(0);
     if (raw->session) raw->bridge->stop(raw->session);
     close_fd(&raw->io.fd);
     close_fd(&raw->listener);
     raw->bridge = NULL;
     raw->session = 0;
+    raw->binding = 0;
     raw->up_offset = raw->up_len = raw->submitted = raw->down_offset = raw->down_len = 0;
     raw->send_deadline = raw->upload_deadline = 0;
     memset(raw->upload, 0, sizeof(raw->upload));
@@ -714,7 +733,8 @@ static void open_raw(struct raw_stream *raw, const struct service_policy *p, con
     const uintptr_t session = p->bridge ? p->bridge->session() : 0;
     if (session != raw->session && raw->session) close_raw(raw);
     if (!session || raw->listener >= 0 || esp_timer_get_time() < raw->retry_after) return;
-    const uint16_t port = p->bridge->port(session);
+    const uint32_t binding = tail_services_raw_generation();
+    const uint16_t port = binding ? p->bridge->port(session, binding) : 0;
     if (!port || port == HTTP_PORT || port == TELNET_PORT) return;
     int fd = bind_service(wg, port);
     struct wg_interface check;
@@ -722,7 +742,9 @@ static void open_raw(struct raw_stream *raw, const struct service_policy *p, con
         p->bridge->session() == session && listen(fd, 1) == 0) {
         raw->bridge = p->bridge;
         raw->session = session;
+        raw->binding = binding;
         raw->listener = fd;
+        publish_listening_port(port);
     } else {
         close_fd(&fd);
         raw->retry_after = esp_timer_get_time() + SERVICE_RETRY_MS * INT64_C(1000);
@@ -731,7 +753,8 @@ static void open_raw(struct raw_stream *raw, const struct service_policy *p, con
 
 static bool raw_client_live(const struct raw_stream *raw)
 {
-    return raw_live(raw) && generation_live(raw->io.generation);
+    return raw_live(raw) && generation_live(raw->io.generation) &&
+           raw->binding == tail_services_raw_generation();
 }
 
 /* At most one socket read/send and one new ATT operation per pass. Neither

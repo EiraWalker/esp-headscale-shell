@@ -127,6 +127,8 @@
 !/esp-idf/main/dx32_bridge.c
 !/esp-idf/main/dx32_bridge.h
 !/esp-idf/main/gatt_tunnel.h
+!/esp-idf/main/gatt_tunnel_control.c
+!/esp-idf/main/gatt_tunnel_control.h
 !/esp-idf/main/lan_shell.c
 !/esp-idf/main/lan_shell.h
 !/esp-idf/main/tail_services.c
