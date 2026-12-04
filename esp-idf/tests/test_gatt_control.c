@@ -235,6 +235,13 @@ int main(void)
     drain();
     command(&usb, "ble scan-results\r", "scan timed out");
     assert(cancellations == 1 && !leased);
+    command(&usb, "ble scan\r", "scan queued");
+    drain();
+    now += 6000000;
+    scanning = false;
+    scan_callback(&done, scan_arg); /* SDK completes after the watchdog, before the USB poll. */
+    command(&usb, "ble scan-results\r", "scan timed out");
+    assert(cancellations == 1 && !leased);
     committed[committed_len - 1] |= 0x80; /* Corrupt persisted flags must fail closed on boot. */
     board_gatt_control_init();
     command(&usb, "ble status\r", "No BLE profile");

@@ -60,7 +60,7 @@ static struct {
     int64_t setup_deadline;
     ble_addr_t peer;
     struct gatt_profile profile;
-    uint16_t conn, start, end, last_chr, module_rx, module_tx, tx_desc_end, cccd, write_decl;
+    uint16_t conn, start, end, last_chr, module_rx, module_tx, tx_desc_end, cccd;
     bool with_response;
 } host = {.conn = BLE_HS_CONN_HANDLE_NONE};
 static struct {
@@ -189,11 +189,14 @@ static int char_result(uint16_t conn, const struct ble_gatt_error *error,
         host.tx_desc_end = chr->def_handle - 1;
     }
     if (uuid_matches(&chr->uuid, &host.profile.tx)) {
-        if (host.module_rx || !(chr->properties & (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP))) {
+        /* A Write Command has no ATT result and can be dropped by a peer
+         * that still answers subsequent requests. Keep it legacy-only. */
+        const uint8_t writes = BLE_GATT_CHR_PROP_WRITE |
+                               (host.profile.legacy ? BLE_GATT_CHR_PROP_WRITE_NO_RSP : 0);
+        if (host.module_rx || !(chr->properties & writes)) {
             close_link();
             return 0;
         } else {
-            host.write_decl = chr->def_handle;
             host.module_rx = chr->val_handle;
             host.with_response = (chr->properties & BLE_GATT_CHR_PROP_WRITE) != 0;
         }
@@ -283,13 +286,10 @@ static int command_barrier_result(uint16_t conn, const struct ble_gatt_error *er
 {
     if (callback_current(conn, arg, STREAM)) {
         uint8_t config[2];
-        const bool ok = !error->status && attr && attr->om &&
-            attr->handle == (host.profile.legacy ? host.cccd : host.write_decl);
-        const size_t len = ok ? OS_MBUF_PKTLEN(attr->om) : 0;
-        const bool barrier = host.profile.legacy ?
-            len == sizeof(config) && !os_mbuf_copydata(attr->om, 0, sizeof(config), config) &&
-                config[0] == 1 && config[1] == 0 : len == 5 || len == 19;
-        ack_write(ok && barrier && authorized(), true);
+        ack_write(!error->status && attr && attr->handle == host.cccd && attr->om &&
+                  OS_MBUF_PKTLEN(attr->om) == sizeof(config) &&
+                  !os_mbuf_copydata(attr->om, 0, sizeof(config), config) &&
+                  config[0] == 1 && config[1] == 0 && authorized(), true);
     }
     return 0;
 }
@@ -503,10 +503,7 @@ static void process_write(void)
          * never submit the next command until the peer has answered it. */
         rc = ble_gattc_write_no_rsp_flat(host.conn, host.module_rx, data, len);
         if (!rc) {
-            /* A generic peer need not expose a readable CCCD. Read the
-             * standard characteristic declaration, not application data. */
-            rc = ble_gattc_read(host.conn, host.profile.legacy ? host.cccd : host.write_decl,
-                                command_barrier_result, arg);
+            rc = ble_gattc_read(host.conn, host.cccd, command_barrier_result, arg);
         }
     }
     if (rc) {

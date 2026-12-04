@@ -142,8 +142,11 @@ static int scan_event(struct ble_gap_event *event, void *arg)
             }
         }
     }
+    const int64_t deadline = scan.deadline;
     portEXIT_CRITICAL(&scan_lock);
-    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) scan_finish(event->disc_complete.reason);
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        scan_finish(esp_timer_get_time() >= deadline ? -ETIMEDOUT : event->disc_complete.reason);
+    }
     return 0;
 }
 

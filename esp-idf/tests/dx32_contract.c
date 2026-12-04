@@ -594,29 +594,14 @@ static void replay_msh(int count, char **files)
     printf("DX32 MSH replay PASS: %d real UART captures through scripted GATT\n", count / 2);
 }
 
-static void generic_config(void)
+static void connect_generic(const gatt_tunnel_config_t *config)
 {
-    gatt_tunnel_config_t config = {.address = "C1:20:00:00:00:01", .random_address = true,
-        .service = "3b9d4f87-0a2b-49c8-88d6-112233445566", .tx = "fFa1", .rx = "ffA2",
-        .port = 4324};
-    assert(gatt_tunnel_validate(&config));
-    strcpy(config.rx, "0000ffa1-0000-1000-8000-00805f9b34fb");
-    assert(gatt_tunnel_validate(&config)); /* A characteristic may implement both roles. */
-    strcpy(config.rx, "gg01");
-    assert(!gatt_tunnel_validate(&config));
-    strcpy(config.rx, "0000ffa2-0000-1000-8000-00805f9b34fb");
-    assert(gatt_tunnel_validate(&config));
-    config.port = 80;
-    assert(!gatt_tunnel_validate(&config));
-    assert(gatt_tunnel_start(&config, 123) == -EINVAL);
-    assert(!gatt_tunnel_port(0, 123));
-    config.port = 4324;
     generic = true;
     svc.fn = NULL;
     chr.fn = NULL;
     dsc.fn = NULL;
     wr.fn = NULL;
-    assert(gatt_tunnel_start(&config, 123) == 0);
+    assert(gatt_tunnel_start(config, 123) == 0);
     drain();
     assert(requested.type == BLE_ADDR_RANDOM && requested.val[5] == 0xc1);
     dialing = false;
@@ -635,6 +620,31 @@ static void generic_config(void)
     service(0, 10, 19);
     service(BLE_HS_EDONE, 0, 0);
     drain();
+}
+
+static void generic_config(void)
+{
+    gatt_tunnel_config_t config = {.address = "C1:20:00:00:00:01", .random_address = true,
+        .service = "3b9d4f87-0a2b-49c8-88d6-112233445566", .tx = "fFa1", .rx = "ffA2",
+        .port = 4324};
+    assert(gatt_tunnel_validate(&config));
+    strcpy(config.rx, "0000ffa1-0000-1000-8000-00805f9b34fb");
+    assert(gatt_tunnel_validate(&config)); /* A characteristic may implement both roles. */
+    strcpy(config.rx, "gg01");
+    assert(!gatt_tunnel_validate(&config));
+    strcpy(config.rx, "0000ffa2-0000-1000-8000-00805f9b34fb");
+    assert(gatt_tunnel_validate(&config));
+    config.port = 80;
+    assert(!gatt_tunnel_validate(&config));
+    assert(gatt_tunnel_start(&config, 123) == -EINVAL);
+    assert(!gatt_tunnel_port(0, 123));
+    config.port = 4324;
+    connect_generic(&config);
+    characteristic(0xffa1, BLE_GATT_CHR_PROP_WRITE_NO_RSP, 11, 12);
+    drain();
+    assert(!dsc.fn && !dx32_bridge_ready() && !gatt_tunnel_port(dx32_bridge_session(), 123));
+    disconnect_peer();
+    connect_generic(&config);
     characteristic(0xffa1, BLE_GATT_CHR_PROP_WRITE, 11, 12);
     characteristic(0xffa2, BLE_GATT_CHR_PROP_NOTIFY, 13, 14);
     characteristic(0xffe3, BLE_GATT_CHR_PROP_NOTIFY, 17, 18);
@@ -658,8 +668,12 @@ static void generic_config(void)
     }
     assert(output_len == sizeof(tx) && !memcmp(output, tx, sizeof(tx)));
     auto_respond = false;
+    for (unsigned i = 0; i < 33; ++i) notify(gap.fn, gap.arg, 14, false, tx, 61);
+    assert(gatt_tunnel_port(epoch, 123) == 4324);
+    notify(gap.fn, gap.arg, 14, false, tx, 61);
+    drain();
+    assert(!gatt_tunnel_port(epoch, 123) && dx32_bridge_read_for(epoch, rx, sizeof(rx), 0) == -ENOTCONN);
     disconnect_peer();
-    assert(!gatt_tunnel_port(epoch, 123));
     generic = false;
 }
 

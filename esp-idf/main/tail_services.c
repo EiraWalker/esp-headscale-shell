@@ -763,6 +763,14 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
 {
     const tail_services_raw_bridge_t *bridge = raw->bridge;
     if (!raw_client_live(raw)) return false;
+    if (raw->up_offset < raw->up_len) {
+        if (esp_timer_get_time() >= raw->upload_deadline) return false;
+        /* Observe EOF or a socket error during ATT backpressure without
+         * consuming more TCP bytes while the upload slice is occupied. */
+        uint8_t byte;
+        const ssize_t n = recv(raw->io.fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+        if (n == 0 || (n < 0 && !transient_recv())) return false;
+    }
     if (raw->submitted) {
         const int n = bridge->poll(raw->session);
         if (n < 0 || (n > 0 && (size_t)n != raw->submitted)) return false;
@@ -780,11 +788,13 @@ static bool pump_raw(struct raw_stream *raw, bool socket_readable, bool socket_w
             raw->upload_deadline = esp_timer_get_time() + RAW_UPLOAD_TIMEOUT_US;
         }
     }
-    if (raw->up_offset != raw->up_len && esp_timer_get_time() >= raw->upload_deadline) return false;
     if (!raw->submitted && raw->up_offset < raw->up_len) {
         if (!raw_client_live(raw)) return false;
+        const int64_t left_ms = (raw->upload_deadline - esp_timer_get_time()) / INT64_C(1000);
+        if (left_ms <= 0) return false;
+        const uint32_t timeout = left_ms < RAW_ATT_TIMEOUT_MS ? (uint32_t)left_ms : RAW_ATT_TIMEOUT_MS;
         const size_t remaining = raw->up_len - raw->up_offset;
-        const int n = bridge->submit(raw->session, raw->upload + raw->up_offset, remaining, RAW_ATT_TIMEOUT_MS);
+        const int n = bridge->submit(raw->session, raw->upload + raw->up_offset, remaining, timeout);
         if (n < 0 || (size_t)n > remaining) return false;
         raw->submitted = n;
     }

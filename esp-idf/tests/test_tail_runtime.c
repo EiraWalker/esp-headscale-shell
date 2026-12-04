@@ -39,7 +39,7 @@ static int http_listener = -1, telnet_listener = -1, raw_listener = -1;
 static int http_client = -1, telnet_client = -1, raw_client = -1, rejected = -1;
 static TaskHandle_t task;
 static jmp_buf finish;
-static uint8_t binary[1373];
+static uint8_t binary[1373], notifications[1511];
 static uint8_t dx_input[sizeof(binary)];
 static size_t dx_used, dx_queued, rx_given, tcp_given;
 static unsigned blocked_sends, ack_wait;
@@ -54,15 +54,16 @@ static void dx_stop(uintptr_t session)
     if (session != dx_session()) return;
     armed = false;
     ++stops;
+    dx_queued = 0;
 }
 static int dx_read(uintptr_t session, uint8_t *out, size_t capacity, uint32_t timeout)
 {
     if (session != dx_session()) return -ENOTCONN;
     assert(armed && !timeout && capacity >= 113);
-    if (!data_available || rx_given == sizeof(binary)) return 0;
-    size_t n = sizeof(binary) - rx_given;
+    if (!data_available || rx_given == sizeof(notifications)) return 0;
+    size_t n = sizeof(notifications) - rx_given;
     if (n > 113) n = 113;
-    memcpy(out, binary + rx_given, n);
+    memcpy(out, notifications + rx_given, n);
     rx_given += n;
     return n;
 }
@@ -121,7 +122,7 @@ unsigned ulTaskNotifyTake(int clear, int wait)
         assert(http_listener < 0 && telnet_listener < 0); /* SO_BINDTODEVICE failed; no fallback. */
         reject_device = false;
     } else {
-        assert(phase == 19 && stops == 3 && !armed);
+        assert(phase == 20 && stops == 3 && !armed);
         for (unsigned i = 0; i < next_fd; ++i) assert(!sockets[i].open);
         longjmp(finish, 1);
     }
@@ -209,7 +210,7 @@ ssize_t send(int fd, const void *bytes, size_t len, int flags)
     struct endpoint *ep = &sockets[fd];
     assert(ep->open && ep->nonblock && fd != rejected && flags == MSG_DONTWAIT);
     if (fd == raw_client) {
-        if (phase == 16 || phase == 17) { errno = EAGAIN; return -1; }
+        if (phase == 17 || phase == 18) { errno = EAGAIN; return -1; }
         assert(phase == 8 || phase == 9);
         if (++blocked_sends % 3 == 1) { errno = EAGAIN; return -1; }
         if (len > 17) len = 17;
@@ -221,7 +222,14 @@ ssize_t send(int fd, const void *bytes, size_t len, int flags)
 }
 ssize_t recv(int fd, void *bytes, size_t len, int flags)
 {
-    assert(sockets[fd].open && sockets[fd].nonblock && flags == MSG_DONTWAIT);
+    assert(sockets[fd].open && sockets[fd].nonblock);
+    if (flags == (MSG_DONTWAIT | MSG_PEEK)) {
+        assert(fd == raw_client && len == 1);
+        if (phase == 14) { assert(dx_queued); return 0; }
+        errno = EAGAIN;
+        return -1;
+    }
+    assert(flags == MSG_DONTWAIT);
     if (fd == raw_client) {
         if (phase == 10) {
             old_raw_listener = raw_listener;
@@ -231,8 +239,7 @@ ssize_t recv(int fd, void *bytes, size_t len, int flags)
             *(uint8_t *)bytes = 0xa5;
             return 1;
         }
-        if (phase == 13) return 0; /* TCP EOF must revoke this BLE epoch. */
-        assert((phase == 8 || phase == 9) && tcp_given < sizeof(binary));
+        assert((phase == 8 || phase == 9 || phase == 13) && tcp_given < sizeof(binary));
         size_t n = sizeof(binary) - tcp_given;
         if (n > 211) n = 211;
         assert(n <= len);
@@ -301,7 +308,7 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         return 2;
     case 9:
         assert(!sockets[rejected].open && armed && !stops);
-        if (dx_used != sizeof(binary) || sockets[raw_client].used != sizeof(binary)) {
+        if (dx_used != sizeof(binary) || sockets[raw_client].used != sizeof(notifications)) {
             int ready = 0;
             if (tcp_given < sizeof(binary) && FD_ISSET(raw_client, &watched)) {
                 FD_SET(raw_client, readable);
@@ -312,7 +319,7 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
             return ready;
         }
         assert(!memcmp(dx_input, binary, sizeof(binary)));
-        assert(!memcmp(sockets[raw_client].output, binary, sizeof(binary)));
+        assert(!memcmp(sockets[raw_client].output, notifications, sizeof(notifications)));
         return 0;
     case 10:
         FD_SET(raw_client, readable);
@@ -327,34 +334,38 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
         return 1;
     case 13:
         assert(sockets[raw_client].open && armed && !stops);
+        tcp_given = 0;
         FD_SET(raw_client, readable);
         return 1;
     case 14:
+        assert(dx_queued && !dx_used); /* Upload waits for ATT; peer now closes. */
+        return 0;
+    case 15:
         assert(!sockets[raw_client].open && !armed && stops == 1);
         ++ble_session;
         armed = true;
         raw_client = -1;
         return 0;
-    case 15:
+    case 16:
         assert(sockets[raw_listener].open && armed && tail_services_raw_listening() == 4324);
         FD_SET(raw_listener, readable);
         return 1;
-    case 16:
+    case 17:
         assert(sockets[raw_client].open && !sockets[raw_client].used);
         rx_given = 0;
         return 0;
-    case 17:
+    case 18:
         assert(rx_given == 113 && FD_ISSET(raw_client, &writes));
         clock_us += RAW_SOCKET_TIMEOUT_US;
         return 0;
-    case 18:
+    case 19:
         assert(!sockets[raw_client].open && !sockets[raw_client].used && !armed && stops == 2);
         assert(!tail_services_raw_listening());
         ++ble_session;
         armed = true;
         raw_client = -1;
         return 0;
-    case 19:
+    case 20:
         assert(sockets[raw_listener].open && armed && tail_services_raw_generation());
         tail_services_update(0);
         assert(!tail_services_raw_generation());
@@ -369,6 +380,7 @@ int select(int nfds, fd_set *readable, fd_set *writable, fd_set *errors, struct 
 int main(void)
 {
     for (size_t i = 0; i < sizeof(binary); ++i) binary[i] = (uint8_t)(i * 131U);
+    for (size_t i = 0; i < sizeof(notifications); ++i) notifications[i] = (uint8_t)(255U - i * 117U);
     wg.ip = htonl(VPN);
     wg.state = wg.output = &wg;
     tail_services_set_raw_bridge(&hooks);

@@ -71,6 +71,7 @@ struct netif *netif_find(const char *name);
 #define F_SETFL 7
 #define O_NONBLOCK 8
 #define MSG_DONTWAIT 9
+#define MSG_PEEK 16
 #define TCP_NODELAY 10
 struct ifreq { char ifr_name[NETIF_NAMESIZE]; };
 struct sockaddr { int sin_family; };

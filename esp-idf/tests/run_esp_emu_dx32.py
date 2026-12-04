@@ -39,7 +39,7 @@ CENTRAL = '02:00:00:00:00:42'
 TARGET = '02:00:00:00:00:32'
 DECOY = '02:00:00:00:00:33'
 FATAL = re.compile(rb'assert failed|Guru Meditation|watchdog got triggered|PANIC:|Backtrace:', re.I)
-USB_PASSKEY = re.compile(rb'DX32 BLE passkey ([0-9]{6})\r?\n')
+USB_PASSKEY = re.compile(rb'(?:DX32|GATT) BLE passkey ([0-9]{6})\r?\n')
 BOARD_IO = "'dx32_bridge.c'::io"
 BOARD_HOST = "'dx32_bridge.c'::host"
 # esp-emulator v1.3.0 tools/bumble_test.py: controller housekeeping for
@@ -293,7 +293,7 @@ def console_capture(path, *, mask_passkey):
         try:
             yield reader, raw
         finally:
-            path.write_bytes(re.sub(rb'(DX32 BLE passkey )[0-9]{1,6}', rb'\1[REDACTED]', reader.read_bytes()))
+            path.write_bytes(re.sub(rb'((?:DX32|GATT) BLE passkey )[0-9]{1,6}', rb'\1[REDACTED]', reader.read_bytes()))
 
 
 async def observe_mailbox(paths, port, out, phase, *, ready, payload=b'', handles=None):
