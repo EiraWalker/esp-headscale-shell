@@ -374,11 +374,13 @@ static int start_capture(board_console_t *console, command_id_t id)
     return 0;
 }
 
-static const struct {
+typedef struct {
     const char *verb;
     enum board_net_command command;
     const char *argument;
-} wifi_commands[] = {
+} network_command_t;
+
+static const network_command_t wifi_commands[] = {
     {"scan", BOARD_NET_WIFI_SCAN, NULL},
     {"connect", BOARD_NET_WIFI_CONNECT, "\"SSID\""},
     {"disconnect", BOARD_NET_WIFI_DISCONNECT, NULL},
@@ -393,6 +395,48 @@ static const struct {
     {"peers", BOARD_NET_HEAD_PEERS, NULL},
     {"reconnect", BOARD_NET_HEAD_RECONNECT, NULL},
 };
+
+typedef struct {
+    const char *name;
+    const network_command_t *network_commands; /* Non-NULL for admin-only network groups. */
+    size_t network_count;
+} root_command_t;
+
+static const root_command_t roots[] = {
+    {.name = "board"},
+    {.name = "clear"},
+    {"headscale", head_commands, sizeof(head_commands) / sizeof(head_commands[0])},
+    {.name = "help"},
+    {.name = "history"},
+    {.name = "resize"},
+    {.name = "retval"},
+    {"wifi", wifi_commands, sizeof(wifi_commands) / sizeof(wifi_commands[0])},
+};
+#define ROOT_COUNT (sizeof(roots) / sizeof(roots[0]))
+
+static const char network_help_verb[] = "help";
+
+static const root_command_t *find_root(const char *word, size_t len)
+{
+    for (size_t i = 0; i < ROOT_COUNT; ++i) {
+        if (word_is(word, len, roots[i].name)) return &roots[i];
+    }
+    return NULL;
+}
+
+static void root_help(board_console_t *c)
+{
+    const char *separator = "Commands: ";
+    const bool admin = is_admin(c);
+    for (size_t i = 0; i < ROOT_COUNT; ++i) {
+        if (!roots[i].network_commands || admin) {
+            board_console_write(c, separator);
+            board_console_write(c, roots[i].name);
+            separator = ", ";
+        }
+    }
+    board_console_write(c, "\r\n");
+}
 
 static void network_line(void *ctx, const char *line)
 {
@@ -465,27 +509,25 @@ static void remember_key_server(void *ctx, const char *server)
     if (len < sizeof(request->key_server)) memcpy(request->key_server, server, len + 1);
 }
 
-static int network_group(board_console_t *c, size_t argc, char **argv, bool has_control, bool legacy)
+static int network_group(board_console_t *c, const root_command_t *group,
+                         size_t argc, char **argv, bool has_control, bool legacy)
 {
     if (legacy || !is_admin(c)) {
         reply(c, "", admin_required);
         return -EPERM;
     }
-    const bool wifi = strcmp(argv[0], "wifi") == 0;
-    const size_t count = wifi ? sizeof(wifi_commands) / sizeof(wifi_commands[0]) :
-                                sizeof(head_commands) / sizeof(head_commands[0]);
-    const bool help = !has_control && argc == 2 && strcmp(argv[1], "help") == 0;
-    for (size_t i = 0; !has_control && i < count; ++i) {
-        const char *verb = wifi ? wifi_commands[i].verb : head_commands[i].verb;
-        const char *arg = wifi ? wifi_commands[i].argument : head_commands[i].argument;
+    const bool help = !has_control && argc == 2 && strcmp(argv[1], network_help_verb) == 0;
+    for (size_t i = 0; !has_control && i < group->network_count; ++i) {
+        const network_command_t *cmd = &group->network_commands[i];
+        const char *arg = cmd->argument;
         if (help) {
             char line[64];
-            snprintf(line, sizeof(line), "%s %s%s%s", argv[0], verb, arg ? " " : "", arg ? arg : "");
+            snprintf(line, sizeof(line), "%s %s%s%s", group->name, cmd->verb, arg ? " " : "", arg ? arg : "");
             reply(c, "", line);
             continue;
         }
-        if (argc != (arg ? 3U : 2U) || strcmp(argv[1], verb) != 0) continue;
-        board_net_request_t request = {.command = wifi ? wifi_commands[i].command : head_commands[i].command};
+        if (argc != (arg ? 3U : 2U) || strcmp(argv[1], cmd->verb) != 0) continue;
+        board_net_request_t request = {.command = cmd->command};
         if (request.command == BOARD_NET_WIFI_CONNECT) {
             const size_t n = strlen(argv[2]);
             if (!n || n >= sizeof(request.ssid) || !valid_utf8(argv[2])) break;
@@ -522,12 +564,10 @@ static int network_group(board_console_t *c, size_t argc, char **argv, bool has_
         }
         return network_request(c, &request);
     }
-    if (help) {
-        reply(c, argv[0], " help");
-        return 0;
-    }
-    reply(c, "Invalid network command; type ", wifi ? "wifi help" : "headscale help");
-    return -EINVAL;
+    if (!help) board_console_write(c, "Invalid network command; type ");
+    board_console_write(c, group->name);
+    reply(c, " ", network_help_verb);
+    return help ? 0 : -EINVAL;
 }
 
 bool board_console_poll(board_console_t *c)
@@ -560,9 +600,7 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
     }
     if (argc == 1 && strcmp(argv[0], "help") == 0) {
         if (!legacy_mode) {
-            reply(console, "Commands: ", is_admin(console) ?
-                  "board, clear, headscale, help, history, resize, retval, wifi" :
-                  "board, clear, help, history, resize, retval");
+            root_help(console);
         }
         board_help(console, legacy_mode);
         return 0;
@@ -586,8 +624,9 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
             return 0;
         }
     }
-    if (strcmp(argv[0], "wifi") == 0 || strcmp(argv[0], "headscale") == 0) {
-        return network_group(console, argc, argv, has_control, legacy_mode);
+    const root_command_t *root = find_root(argv[0], strlen(argv[0]));
+    if (root && root->network_commands) {
+        return network_group(console, root, argc, argv, has_control, legacy_mode);
     }
     if (strcmp(argv[0], "board") != 0) {
         reply(console, "", "Command not found; type help");
@@ -970,10 +1009,6 @@ static void show_history(board_console_t *console)
     }
 }
 
-static const char *const roots[] = {
-    "board", "clear", "headscale", "help", "history", "resize", "retval", "wifi"
-};
-
 static void complete(board_console_t *console)
 {
     if (console->oversized || (console->cursor < console->len &&
@@ -984,50 +1019,41 @@ static void complete(board_console_t *console)
     while (start < console->cursor && console->line[start] == ' ') {
         ++start;
     }
-    enum { ROOT, BOARD, WIFI, HEADSCALE } group = ROOT;
-    size_t word_end = start;
-    while (word_end < console->cursor && console->line[word_end] != ' ') {
-        ++word_end;
+    size_t end = start;
+    while (end < console->cursor && console->line[end] != ' ') {
+        ++end;
     }
-    if (word_end < console->cursor) {
-        const char *word = console->line + start;
-        const size_t len = word_end - start;
-        if (word_is(word, len, "board")) group = BOARD;
-        else if (word_is(word, len, "wifi")) group = WIFI;
-        else if (word_is(word, len, "headscale")) group = HEADSCALE;
-        else return;
-        if ((group == WIFI || group == HEADSCALE) && !is_admin(console)) return;
-        start = word_end;
+    const bool admin = is_admin(console);
+    const root_command_t *group = NULL;
+    bool board = false;
+    if (end < console->cursor) {
+        group = find_root(console->line + start, end - start);
+        if (!group || (group->network_commands && !admin)) return;
+        board = strcmp(group->name, "board") == 0;
+        if (!board && !group->network_commands) return;
+        start = end + 1;
         while (start < console->cursor && console->line[start] == ' ') {
             ++start;
         }
     }
-
-    const size_t wifi_count = sizeof(wifi_commands) / sizeof(wifi_commands[0]);
-    const size_t head_count = sizeof(head_commands) / sizeof(head_commands[0]);
-    const size_t total = group == BOARD ? COMMAND_COUNT :
-                         group == WIFI ? wifi_count + 1 :
-                         group == HEADSCALE ? head_count + 1 :
-                         sizeof(roots) / sizeof(roots[0]);
-    /* The sum is a compile-time upper bound for every candidate group. */
-    const char *matches[COMMAND_COUNT + sizeof(roots) / sizeof(roots[0]) +
-                        sizeof(wifi_commands) / sizeof(wifi_commands[0]) +
-                        sizeof(head_commands) / sizeof(head_commands[0]) + 1];
+    _Static_assert(ROOT_COUNT <= COMMAND_COUNT &&
+                   sizeof(wifi_commands) / sizeof(wifi_commands[0]) + 1 <= COMMAND_COUNT &&
+                   sizeof(head_commands) / sizeof(head_commands[0]) + 1 <= COMMAND_COUNT,
+                   "Completion matches must fit, including network help verbs");
+    const char *matches[COMMAND_COUNT];
     size_t count = 0;
     const size_t prefix = console->cursor - start;
+    const size_t total = board ? COMMAND_COUNT : group ? group->network_count + 1 : ROOT_COUNT;
     for (size_t i = 0; i < total; ++i) {
         const char *name;
-        if (group == BOARD) {
-            if (commands[i].admin_only && !is_admin(console)) continue;
+        if (board) {
+            if (commands[i].admin_only && !admin) continue;
             name = commands[i].name;
-        } else if (group == WIFI) {
-            name = i == wifi_count ? "help" : wifi_commands[i].verb;
-        } else if (group == HEADSCALE) {
-            name = i == head_count ? "help" : head_commands[i].verb;
+        } else if (group) {
+            name = i < group->network_count ? group->network_commands[i].verb : network_help_verb;
         } else {
-            name = roots[i];
-            if (!is_admin(console) &&
-                (strcmp(name, "wifi") == 0 || strcmp(name, "headscale") == 0)) continue;
+            if (roots[i].network_commands && !admin) continue;
+            name = roots[i].name;
         }
         if (prefix <= strlen(name) && memcmp(console->line + start, name, prefix) == 0) {
             matches[count++] = name;
@@ -1039,6 +1065,7 @@ static void complete(board_console_t *console)
     if (count == 1) {
         char suffix[16];
         const size_t len = strlen(matches[0]) - prefix;
+        if (len >= sizeof(suffix)) return;
         memcpy(suffix, matches[0] + prefix, len);
         suffix[len] = ' ';
         insert(console, suffix, len + (console->cursor == console->len ? 1U : 0U));

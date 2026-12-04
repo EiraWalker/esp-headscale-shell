@@ -454,6 +454,65 @@ static void test_network_management_is_discoverable_on_usb(void)
     CHECK(strstr(cap.data, "headscale authkey"));
 }
 
+static void expect_tab(board_console_t *console, struct capture *cap, const char *input,
+                       const char *output)
+{
+    stream(console, "\x15"); /* Clear the previous draft. */
+    stream(console, input);
+    *cap = (struct capture){0};
+    stream(console, "\t");
+    expect(cap, output);
+}
+
+static void test_network_command_completion(void)
+{
+    const unsigned admin_roles[] = {BOARD_CONSOLE_PHYSICAL_USB, BOARD_CONSOLE_AUTHORIZED_TAILNET};
+    const struct { const char *input; const char *suffix; } verbs[] = {
+        {"  wifi   sc", "an "}, {"wifi st", "atus "}, {"wifi d", "isconnect "},
+        {"wifi r", "econnect "}, {"wifi xyz", ""},
+        {"headscale l", "ogin-server "}, {"headscale a", "uthkey "},
+        {"headscale u", "p "}, {"headscale d", "own "}, {"headscale s", "tatus "},
+        {"headscale r", "econnect "}, {"headscale h", "elp "}, {"board ver", "sion "},
+    };
+    struct capture cap = {0};
+    board_console_t console;
+    for (size_t i = 0; i < sizeof(admin_roles) / sizeof(admin_roles[0]); ++i) {
+        board_console_init(&console, collect, &cap, admin_roles[i], NULL, NULL, NULL);
+        expect_tab(&console, &cap, "wi", "fi ");
+        expect_tab(&console, &cap, "hea", "dscale ");
+        expect_tab(&console, &cap, "he", "\r\n  headscale  help\r\nesp-idf> he");
+        expect_tab(&console, &cap, "wi\t  con", "nect ");
+        expect_tab(&console, &cap, "wifi con AP\x1b[D\x1b[D\x1b[D", "nect AP\x1b[3D");
+        expect_tab(&console, &cap, "wifi ", "\r\n  scan  connect  disconnect  reconnect  status"
+                   "  help\r\nesp-idf> wifi ");
+        expect_tab(&console, &cap, "wifi s", "\r\n  scan  status\r\nesp-idf> wifi s");
+        expect_tab(&console, &cap, "hea\tpe", "ers ");
+        expect_tab(&console, &cap, "headscale ", "\r\n  login-server  authkey  up  down  status  peers"
+                   "  reconnect  help\r\nesp-idf> headscale ");
+        expect_tab(&console, &cap, "wifi h", "elp ");
+        stream(&console, "\n");
+        CHECK(strstr(cap.data, "\r\nwifi status\r\n"));
+        expect_tab(&console, &cap, "wifi connect AP", "");
+        for (size_t v = 0; v < sizeof(verbs) / sizeof(verbs[0]); ++v) {
+            expect_tab(&console, &cap, verbs[v].input, verbs[v].suffix);
+        }
+    }
+
+    board_console_init(&console, collect, &cap, 0, NULL, NULL, NULL);
+    expect_tab(&console, &cap, "wi", "");
+    expect_tab(&console, &cap, "hea", "");
+    expect_tab(&console, &cap, "he", "lp ");
+    expect_tab(&console, &cap, "", "\r\n  board  clear  help  history  resize  retval\r\nesp-idf> ");
+    expect_tab(&console, &cap, "wifi ", "");
+    expect_tab(&console, &cap, "headscale ", "");
+    expect_tab(&console, &cap, "headscale a", "");
+    expect_tab(&console, &cap, "board ver", "sion ");
+    expect_tab(&console, &cap, "board prov", "");
+    cap = (struct capture){0};
+    stream(&console, "\x15help\n");
+    CHECK(strstr(cap.data, "\r\nCommands: board, clear, help, history, resize, retval\r\n"));
+}
+
 struct net_fixture {
     board_net_request_t requests[16];
     size_t count;
@@ -499,6 +558,11 @@ static void test_network_management_usb_dispatch_and_hidden_input(void)
 
     stream(&usb, "wifi connect \"Access Point\"\r");
     CHECK(f.count == 0 && strstr(cap.data, "Wi-Fi password (hidden"));
+    const size_t hidden_prompt_end = cap.used;
+    stream(&usb, "\twifi\x03");
+    CHECK(f.count == 0 && strcmp(cap.data + hidden_prompt_end,
+                                 "\r\nNetwork input cancelled\r\nesp-idf> ") == 0);
+    stream(&usb, "wifi connect \"Access Point\"\r");
     stream(&usb, "\nprivate-passwordX\b\r\n");
     CHECK(f.count == 1 && f.requests[0].command == BOARD_NET_WIFI_CONNECT);
     CHECK(strcmp(f.requests[0].ssid, "Access Point") == 0);
@@ -593,67 +657,11 @@ static void test_authorized_tailnet_has_usb_command_permissions(void)
     CHECK(raw.tailnet_count == 1);
 }
 
-static void check_completion(unsigned flags, const char *input, const char *expected,
-                             const char *listed, const char *not_listed)
-{
-    struct capture cap = {0};
-    board_console_t console;
-    board_console_init(&console, collect, &cap, flags, NULL, NULL, NULL);
-    stream(&console, input);
-    CHECK(console.len == strlen(expected));
-    CHECK(memcmp(console.line, expected, console.len) == 0);
-    if (listed) CHECK(strstr(cap.data, listed));
-    if (not_listed) CHECK(!strstr(cap.data, not_listed));
-}
-
-static void test_network_tab_completion(void)
-{
-    const unsigned admins[] = {BOARD_CONSOLE_PHYSICAL_USB, BOARD_CONSOLE_AUTHORIZED_TAILNET};
-    for (size_t i = 0; i < sizeof(admins) / sizeof(admins[0]); ++i) {
-        const unsigned flags = admins[i];
-        check_completion(flags, "wi\t", "wifi ", NULL, NULL);
-        check_completion(flags, "heads\t", "headscale ", NULL, NULL);
-        check_completion(flags, "wifi \t", "wifi ",
-                         "  scan  connect  disconnect  reconnect  status  help", NULL);
-        check_completion(flags, "headscale \t", "headscale ",
-                         "  login-server  authkey  up  down  status  peers  reconnect  help", NULL);
-        check_completion(flags, "wifi s\t", "wifi s", "  scan  status", NULL);
-        check_completion(flags, "wifi sc\t", "wifi scan ", NULL, NULL);
-        check_completion(flags, "wifi st\t", "wifi status ", NULL, NULL);
-        check_completion(flags, "wifi c\t", "wifi connect ", NULL, NULL);
-        check_completion(flags, "wifi d\t", "wifi disconnect ", NULL, NULL);
-        check_completion(flags, "wifi r\t", "wifi reconnect ", NULL, NULL);
-        check_completion(flags, "wifi h\t", "wifi help ", NULL, NULL);
-        check_completion(flags, "headscale l\t", "headscale login-server ", NULL, NULL);
-        check_completion(flags, "headscale a\t", "headscale authkey ", NULL, NULL);
-        check_completion(flags, "headscale u\t", "headscale up ", NULL, NULL);
-        check_completion(flags, "headscale d\t", "headscale down ", NULL, NULL);
-        check_completion(flags, "headscale s\t", "headscale status ", NULL, NULL);
-        check_completion(flags, "headscale p\t", "headscale peers ", NULL, NULL);
-        check_completion(flags, "headscale r\t", "headscale reconnect ", NULL, NULL);
-        check_completion(flags, "headscale h\t", "headscale help ", NULL, NULL);
-        check_completion(flags, "  wifi   sc\t", "  wifi   scan ", NULL, NULL);
-        check_completion(flags, "wifi xyz\t", "wifi xyz", NULL, NULL);
-        check_completion(flags, "wifi connect AP\t", "wifi connect AP", NULL, NULL);
-        check_completion(flags, "wifi con AP\x1b[D\x1b[D\x1b[D\t", "wifi connect AP", NULL, NULL);
-        check_completion(flags, "board ver\t", "board version ", NULL, NULL);
-    }
-
-    /* LAN TLS and Android BLE consoles are not administrative. */
-    check_completion(0, "wi\t", "wi", NULL, NULL);
-    check_completion(0, "heads\t", "heads", NULL, NULL);
-    check_completion(0, "\t", "", "  board  clear  help  history  resize  retval", "headscale");
-    check_completion(0, "wifi \t", "wifi ", NULL, "  scan");
-    check_completion(0, "headscale \t", "headscale ", NULL, "  authkey");
-    check_completion(0, "board pr\t", "board pr", NULL, "  provision");
-    check_completion(0, "board ver\t", "board version ", NULL, NULL);
-}
-
 int main(void)
 {
-    test_network_tab_completion();
     test_authorized_tailnet_has_usb_command_permissions();
     test_network_management_is_discoverable_on_usb();
+    test_network_command_completion();
     test_network_management_usb_dispatch_and_hidden_input();
     test_authkey_capture_stays_bound_across_admin_sessions();
     test_prompt_echo_and_enter();
