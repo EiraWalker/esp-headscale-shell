@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../main/board_console.h"
+#include "../main/board_network_commands.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -440,8 +441,89 @@ static void test_vt100_resize_is_bounded_and_per_terminal(void)
     expect(&a, "Command not available over TLS; type help\r\n");
 }
 
+static void test_network_management_is_discoverable_on_usb(void)
+{
+    struct capture cap = {0};
+    board_console_t console;
+    board_console_init(&console, collect, &cap, BOARD_CONSOLE_PHYSICAL_USB, NULL, NULL, NULL);
+    stream(&console, "wifi help\r\nheadscale help\r\n");
+    CHECK(strstr(cap.data, "wifi connect \"SSID\""));
+    CHECK(strstr(cap.data, "wifi scan"));
+    CHECK(strstr(cap.data, "headscale login-server <url>"));
+    CHECK(strstr(cap.data, "headscale authkey"));
+}
+
+struct net_fixture {
+    board_net_request_t requests[16];
+    size_t count;
+    uint64_t now;
+};
+
+static void net_clock(void *ctx, board_console_status_t *status)
+{
+    status->uptime_ms = ((struct net_fixture *)ctx)->now;
+}
+
+static int record_net(void *ctx, const board_net_request_t *request,
+                      board_net_line_fn emit, void *emit_ctx)
+{
+    struct net_fixture *f = ctx;
+    CHECK(f->count < sizeof(f->requests) / sizeof(f->requests[0]));
+    f->requests[f->count++] = *request;
+    if (request->command == BOARD_NET_HEAD_PEERS) emit(emit_ctx, "No known peers");
+    return 0;
+}
+
+static void test_network_management_usb_dispatch_and_hidden_input(void)
+{
+    struct capture cap = {0}, other = {0};
+    struct net_fixture f = {0};
+    board_console_t usb, remote;
+    const board_console_hooks_t hooks = {.network_command = record_net, .read_status = net_clock};
+    board_console_init(&usb, collect, &cap, BOARD_CONSOLE_PHYSICAL_USB, NULL, &hooks, &f);
+    board_console_init(&remote, collect, &other, 0, NULL, &hooks, &f);
+    stream(&remote, "wifi connect \"Access Point\"\nheadscale authkey\nheadscale down\n");
+    legacy(&remote, "headscale up");
+    CHECK(f.count == 0 && strstr(other.data, "requires physical USB"));
+    CHECK(!strstr(other.data, "(hidden"));
+
+    stream(&usb, "wifi connect \"Access Point\"\r");
+    CHECK(f.count == 0 && strstr(cap.data, "Wi-Fi password (hidden"));
+    stream(&usb, "\nprivate-passwordX\b\r\n");
+    CHECK(f.count == 1 && f.requests[0].command == BOARD_NET_WIFI_CONNECT);
+    CHECK(strcmp(f.requests[0].ssid, "Access Point") == 0);
+    CHECK(strcmp(f.requests[0].value, "private-password") == 0);
+    stream(&usb, "wifi connect \"12345678901234567890123456789012\"\n\n");
+    CHECK(f.count == 2 && strlen(f.requests[1].ssid) == 32 && f.requests[1].value[0] == 0);
+    stream(&usb, "wifi connect \"123456789012345678901234567890123\"\n");
+    stream(&usb, "headscale authkey\nfixture-cancel\x03");
+    stream(&usb, "headscale authkey\nfixture-timeout");
+    f.now += 30000;
+    CHECK(board_console_poll(&usb));
+    stream(&usb, "fixture-late\r");
+    stream(&usb, "\nwifi connect AP\nshort\nheadscale authkey\n\n");
+    CHECK(f.count == 2 && strstr(cap.data, "timed out") && strstr(cap.data, "cancelled"));
+    stream(&usb, "headscale authkey\nfixture-head-key\nheadscale login-server https://controller.test:8443\n");
+    CHECK(f.count == 4 && f.requests[2].command == BOARD_NET_HEAD_KEY);
+    CHECK(strcmp(f.requests[2].value, "fixture-head-key") == 0);
+    CHECK(f.requests[3].command == BOARD_NET_HEAD_URL);
+    CHECK(strcmp(f.requests[3].value, "https://controller.test:8443") == 0);
+    stream(&usb, "wifi scan\nwifi disconnect\nwifi reconnect\nwifi status\nheadscale up\n"
+                 "headscale down\nheadscale status\nheadscale peers\nheadscale reconnect\nhistory\n");
+    const enum board_net_command expected[] = {
+        BOARD_NET_WIFI_SCAN, BOARD_NET_WIFI_DISCONNECT, BOARD_NET_WIFI_RECONNECT, BOARD_NET_WIFI_STATUS,
+        BOARD_NET_HEAD_UP, BOARD_NET_HEAD_DOWN, BOARD_NET_HEAD_STATUS, BOARD_NET_HEAD_PEERS, BOARD_NET_HEAD_RECONNECT,
+    };
+    CHECK(f.count == 4 + sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) CHECK(f.requests[4+i].command == expected[i]);
+    CHECK(strstr(cap.data, "No known peers"));
+    CHECK(!strstr(cap.data, "private-password") && !strstr(cap.data, "fixture-"));
+}
+
 int main(void)
 {
+    test_network_management_is_discoverable_on_usb();
+    test_network_management_usb_dispatch_and_hidden_input();
     test_prompt_echo_and_enter();
     test_legacy_policy_and_shared_value();
     test_status_net_uptime_and_version_wire_format();

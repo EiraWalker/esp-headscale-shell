@@ -6,7 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { DEFAULT_COLUMNS = 80, MAX_TERMINAL_COLUMNS = 250, RESIZE_REPLY_MS = 1000 };
+enum { DEFAULT_COLUMNS = 80, MAX_TERMINAL_COLUMNS = 250, RESIZE_REPLY_MS = 1000,
+       SECRET_TIMEOUT_MS = 30000 };
 
 void board_console_shared_init(board_console_shared_t *shared, board_console_lock_fn lock,
                                board_console_lock_fn unlock, void *ctx)
@@ -374,6 +375,160 @@ static int start_capture(board_console_t *console, command_id_t id)
     return 0;
 }
 
+static const struct {
+    const char *verb;
+    enum board_net_command command;
+    const char *argument;
+} wifi_commands[] = {
+    {"scan", BOARD_NET_WIFI_SCAN, NULL},
+    {"connect", BOARD_NET_WIFI_CONNECT, "\"SSID\""},
+    {"disconnect", BOARD_NET_WIFI_DISCONNECT, NULL},
+    {"reconnect", BOARD_NET_WIFI_RECONNECT, NULL},
+    {"status", BOARD_NET_WIFI_STATUS, NULL},
+}, head_commands[] = {
+    {"login-server", BOARD_NET_HEAD_URL, "<url>"},
+    {"authkey", BOARD_NET_HEAD_KEY, NULL},
+    {"up", BOARD_NET_HEAD_UP, NULL},
+    {"down", BOARD_NET_HEAD_DOWN, NULL},
+    {"status", BOARD_NET_HEAD_STATUS, NULL},
+    {"peers", BOARD_NET_HEAD_PEERS, NULL},
+    {"reconnect", BOARD_NET_HEAD_RECONNECT, NULL},
+};
+
+static void network_line(void *ctx, const char *line)
+{
+    reply(ctx, "", line);
+}
+
+static int network_request(board_console_t *c, const board_net_request_t *request)
+{
+    int rc = c->hooks && c->hooks->network_command ?
+             c->hooks->network_command(c->hook_ctx, request, network_line, c) : -ENOTSUP;
+    if (rc) {
+        reply(c, "", rc == -EINVAL ? "Invalid network configuration" :
+             rc == -EBUSY || rc == -EAGAIN ? "Network busy; try again" :
+             rc == -ENOENT ? "Network configuration missing" : "Network management unavailable");
+    } else if (request->command != BOARD_NET_WIFI_STATUS && request->command != BOARD_NET_HEAD_STATUS &&
+               request->command != BOARD_NET_HEAD_PEERS) {
+        reply(c, "", "Network request queued");
+    }
+    return rc;
+}
+
+static void wipe(void *ptr, size_t n)
+{
+    volatile unsigned char *p = ptr;
+    while (n--) *p++ = 0;
+}
+
+static void clear_secret(board_console_t *c)
+{
+    wipe(&c->secret_request, sizeof(c->secret_request));
+    c->secret_limit = c->secret_used = 0;
+    c->secret_invalid = false;
+}
+
+static bool network_secret(void *ctx, board_console_t *c, uint8_t byte)
+{
+    (void)ctx;
+    const bool password = c->secret_request.command == BOARD_NET_WIFI_CONNECT;
+    if (byte == 3 || byte == '\r' || byte == '\n') {
+        (void)board_console_write(c, "\r\n");
+        if (byte == 3) {
+            reply(c, "", "Network input cancelled");
+            c->last_result = -ECANCELED;
+        } else if (c->secret_invalid || (password ? (c->secret_used && c->secret_used < 8) : !c->secret_used)) {
+            reply(c, "", password ? "Enter 8 to 63 printable characters, or empty for an open AP" :
+                  "Enter a nonempty PreAuthKey of at most 95 printable characters");
+            c->last_result = -EINVAL;
+        } else {
+            c->last_result = network_request(c, &c->secret_request);
+        }
+        clear_secret(c);
+        return true;
+    }
+    if (byte == '\b' || byte == 127) {
+        if (c->secret_used) c->secret_request.value[--c->secret_used] = 0;
+    } else if (byte < (password ? 32 : 33) || byte > 126 || c->secret_used == c->secret_limit) {
+        c->secret_invalid = true; /* Discard through Enter or Ctrl+C, never give bytes to the editor. */
+    } else {
+        c->secret_request.value[c->secret_used++] = (char)byte;
+    }
+    return false;
+}
+
+static int network_group(board_console_t *c, size_t argc, char **argv, bool has_control, bool legacy)
+{
+    if (legacy || !is_usb(c)) {
+        reply(c, "", "Network management requires physical USB");
+        return -EPERM;
+    }
+    const bool wifi = strcmp(argv[0], "wifi") == 0;
+    const size_t count = wifi ? sizeof(wifi_commands) / sizeof(wifi_commands[0]) :
+                                sizeof(head_commands) / sizeof(head_commands[0]);
+    const bool help = !has_control && argc == 2 && strcmp(argv[1], "help") == 0;
+    for (size_t i = 0; !has_control && i < count; ++i) {
+        const char *verb = wifi ? wifi_commands[i].verb : head_commands[i].verb;
+        const char *arg = wifi ? wifi_commands[i].argument : head_commands[i].argument;
+        if (help) {
+            char line[64];
+            snprintf(line, sizeof(line), "%s %s%s%s", argv[0], verb, arg ? " " : "", arg ? arg : "");
+            reply(c, "", line);
+            continue;
+        }
+        if (argc != (arg ? 3U : 2U) || strcmp(argv[1], verb) != 0) continue;
+        board_net_request_t request = {.command = wifi ? wifi_commands[i].command : head_commands[i].command};
+        if (request.command == BOARD_NET_WIFI_CONNECT) {
+            const size_t n = strlen(argv[2]);
+            if (!n || n >= sizeof(request.ssid) || !valid_utf8(argv[2])) break;
+            memcpy(request.ssid, argv[2], n + 1);
+        } else if (request.command == BOARD_NET_HEAD_URL) {
+            if (strlen(argv[2]) >= sizeof(request.value)) break;
+            strcpy(request.value, argv[2]);
+        }
+        if (request.command == BOARD_NET_WIFI_CONNECT || request.command == BOARD_NET_HEAD_KEY) {
+            if (!c->hooks || !c->hooks->network_command) return network_request(c, &request);
+            const bool password = request.command == BOARD_NET_WIFI_CONNECT;
+            board_console_status_t status;
+            snapshot_status(c, &status);
+            c->secret_started_ms = status.uptime_ms;
+            clear_secret(c);
+            if (!board_console_write(c, password ? "Wi-Fi password (hidden, Enter for open AP): " :
+                                                      "Headscale PreAuthKey (hidden): ")) {
+                c->discard_capture_tail = true; /* The transport may have sent part of the prompt. */
+                return -EIO;
+            }
+            c->secret_request = request;
+            c->secret_limit = password ? 63 : 95;
+            c->capture_input = network_secret;
+            return 0;
+        }
+        return network_request(c, &request);
+    }
+    if (help) {
+        reply(c, argv[0], " help");
+        return 0;
+    }
+    reply(c, "Invalid network command; type ", wifi ? "wifi help" : "headscale help");
+    return -EINVAL;
+}
+
+bool board_console_poll(board_console_t *c)
+{
+    if (c->capture_input == network_secret) {
+        board_console_status_t status;
+        snapshot_status(c, &status);
+        if (status.uptime_ms - c->secret_started_ms >= SECRET_TIMEOUT_MS) {
+            clear_secret(c);
+            c->capture_input = NULL;
+            c->discard_capture_tail = true;
+            c->last_result = -ETIMEDOUT;
+            reply(c, "\r\n", "Network input timed out; press Enter to return to the shell");
+        }
+    }
+    return !c->failed;
+}
+
 static int execute(board_console_t *console, char *line, bool legacy_mode)
 {
     char *argv[4];
@@ -388,7 +543,9 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
     }
     if (argc == 1 && strcmp(argv[0], "help") == 0) {
         if (!legacy_mode) {
-            reply(console, "Commands: ", "board, clear, help, history, resize, retval");
+            reply(console, "Commands: ", is_usb(console) ?
+                  "board, clear, headscale, help, history, resize, retval, wifi" :
+                  "board, clear, help, history, resize, retval");
         }
         board_help(console, legacy_mode);
         return 0;
@@ -411,6 +568,9 @@ static int execute(board_console_t *console, char *line, bool legacy_mode)
             reply(console, "", value);
             return 0;
         }
+    }
+    if (strcmp(argv[0], "wifi") == 0 || strcmp(argv[0], "headscale") == 0) {
+        return network_group(console, argc, argv, has_control, legacy_mode);
     }
     if (strcmp(argv[0], "board") != 0) {
         reply(console, "", "Command not found; type help");
@@ -868,7 +1028,7 @@ static void submit(board_console_t *console)
         console->last_result = execute(console, console->line, false);
     }
     reset_line(console);
-    if (!console->capture_input) {
+    if (!console->capture_input && !console->discard_capture_tail) {
         board_console_prompt(console);
     }
 }
@@ -1010,6 +1170,7 @@ static void editor_byte(board_console_t *console, uint8_t byte)
 
 bool board_console_feed(board_console_t *console, const uint8_t *data, size_t len)
 {
+    (void)board_console_poll(console);
     for (size_t i = 0; i < len && !console->failed; ++i) {
         const uint8_t byte = data[i];
         const uint8_t previous = console->previous_eol;

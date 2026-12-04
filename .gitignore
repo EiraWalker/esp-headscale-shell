@@ -115,6 +115,7 @@
 !/esp-idf/main/provision.h
 !/esp-idf/main/board_network.c
 !/esp-idf/main/board_network.h
+!/esp-idf/main/board_network_commands.h
 !/esp-idf/main/board_console.c
 !/esp-idf/main/board_console.h
 !/esp-idf/main/ble_console.c

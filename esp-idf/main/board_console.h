@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "board_network_commands.h"
 
 #define BOARD_CONSOLE_PROMPT "esp-idf> "
 #define BOARD_CONSOLE_LINE_SIZE 192  /* Legacy line, including terminator. */
@@ -58,6 +59,8 @@ typedef struct {
     void (*ble_arm)(void *ctx, board_console_t *console);
     /* Optional status-returning variant, preferred when set. */
     int (*ble_arm_result)(void *ctx, board_console_t *console);
+    int (*network_command)(void *ctx, const board_net_request_t *request,
+                           board_net_line_fn emit, void *emit_ctx);
 } board_console_hooks_t;
 
 /* Explicit fixed storage for static allocation or transport-task stack.
@@ -73,6 +76,10 @@ struct board_console {
     unsigned flags;
     int last_result;
     uint64_t resize_started_ms;
+    uint64_t secret_started_ms;
+    board_net_request_t secret_request;
+    uint8_t secret_used, secret_limit;
+    bool secret_invalid;
     uint16_t len, cursor, history_used, history_pos, draft_cursor;
     uint16_t terminal_columns, csi_row, csi_parameter;
     uint8_t escape, previous_eol, utf8_used, utf8_needed, csi_digits;
@@ -97,6 +104,8 @@ void board_console_init(board_console_t *console, board_console_write_fn write, 
 /* Print just the prompt; TLS handles its ACK and initial CRLF before this. */
 bool board_console_prompt(board_console_t *console);
 bool board_console_feed(board_console_t *console, const uint8_t *data, size_t len);
+/* Expire a hidden prompt even while the USB line is idle. */
+bool board_console_poll(board_console_t *console);
 /* Execute one restricted legacy line (no CR/LF, NUL, or other control bytes).
  * No echo, history, prompt, or negotiation. Transport owns CR filtering,
  * the byte-exact :terminal-v1 upgrade, and any legacy prompt framing.
