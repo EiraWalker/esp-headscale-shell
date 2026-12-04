@@ -28,7 +28,7 @@ Run the host suite from the repository root. It does not open a real network or 
 bash esp-idf/tests/run_host_acceptance.sh
 ```
 
-The GATT fixture drives the production central through scripted NimBLE callbacks. The socket fixture drives the production Tailnet worker through scripted SDK calls. It checks distinct binary streams in both directions, partial I/O, backpressure, timeout, peer denial, and stale-session rejection. The USB control fixture checks completion, profile persistence and reload, scan timeout, and retry behavior against an NVS substitute. It does not test actual flash storage.
+The GATT fixture drives the production central through scripted NimBLE callbacks, including revocation before a queued ATT submission. The socket fixture drives the production Tailnet worker through scripted SDK calls. It checks distinct binary streams in both directions, partial I/O, backpressure, a progressing upload longer than the old batch deadline, EOF while an upload is queued, peer denial, and stale-session rejection. The USB control fixture checks completion, profile persistence and reload (including a save with an uncertain durable result), scan timeout, and retry behavior against an NVS substitute. It does not test actual flash storage.
 
 To cross-build with the SDK layout above, fetch the pinned public MicroLink source first. Use only the tracked defaults. Do not reuse a site, device, or enrolled simulator configuration.
 
@@ -61,13 +61,13 @@ unshare -Urn bash -c 'ip link set dev lo up; exec "$@"' _ \
   --elf "$out/build/esp32s3_tail_console.elf" --out "$out/hci"
 ```
 
-The implementation at `4d3b32cc01a632213fe606a7f595a588f9703b93` passed the host suite and the ESP32-S3 build with ESP-IDF `v5.5.4` and MicroLink `b2521f0eb2082c89e139c2b017247a9820165974`. The application binary was `0x14f480` bytes, with 11% of the app partition free. All four legacy HCI cases passed on the matching image. The SHA-256 digests were:
+The implementation at `3eb959d2b5e9d541c58cd27c53a5db37cb246756` passed the host suite and the ESP32-S3 build with ESP-IDF `v5.5.4` and MicroLink `b2521f0eb2082c89e139c2b017247a9820165974`. The application binary was `0x14f6c0` bytes, with 11% of the app partition free. All four legacy HCI cases passed on the matching image. The SHA-256 digests were:
 
 | Artifact | SHA-256 |
 | --- | --- |
-| Application ELF | `fc33e595213e09d7e7e612cad5502d02281ab4f5fce0479b76a2525384648887` |
-| Application binary | `12219ec50fba5eb3cfd9599d940d48220b96e1e1f5ed1e709306fa8207bea3a3` |
-| Merged emulator image | `17540e9953e58e752680f7f26f7a105cbee0c1691a3caa9e6a739f34ecaceb6b` |
+| Application ELF | `c2c996c072af66fde4f4988c01514bcc54544404cdf0558af840ecdf346508ba` |
+| Application binary | `808086b1871842d95991423efe42be3ee3f381188940cf012242527a2ef7d056` |
+| Merged emulator image | `b9e7d9f263c1e87226a634f6672012eb994d958968e0ab43c34158f24a29963c` |
 
 The separate acceptance gate requires an ESP32-S3, a compatible BLE peripheral, and the Blue Pill running its native BPM1 Shell. On that setup, use an independent BPM1 TCP client and the actual `Allowed Peer` policy. Check valid and wrong PSKs, Shell I/O, denial from a second overlay node and the STA, and recovery after BLE, TCP, and network loss. Neither the host fixture nor legacy HCI compatibility run satisfies this gate.
 
