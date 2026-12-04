@@ -100,6 +100,9 @@
 /esp-idf/*
 !/esp-idf/CMakeLists.txt
 !/esp-idf/PrepareMicroLink.cmake
+!/esp-idf/PrepareMicroLinkEnrollment.cmake
+!/esp-idf/microlink_board_enrollment.h
+!/esp-idf/microlink_board_enrollment.inc
 !/esp-idf/README.md
 !/esp-idf/SIMULATION.md
 !/esp-idf/sdkconfig.defaults

@@ -93,17 +93,29 @@ case "$mode" in
       exit 1
     fi
     overlay="$HOME/.cache/zephyr-headscale-sim/overlay"
-    peer_args=()
+    runner="$app/tests/run_esp_emu_headscale.py"
+    lab_args=()
     if [[ ${1:-} == peers ]]; then
-      peer_args=(--tailscale "$overlay/tailscale_1.104.4_amd64/tailscale")
+      lab_args=(--tailscale "$overlay/tailscale_1.104.4_amd64/tailscale")
+    elif [[ ${1:-} == native ]]; then
+      lab_args=(--native-commands)
+    elif [[ ${1:-} == identity ]]; then
+      runner="$app/tests/test_headscale_identity.py"
     elif [[ $# != 0 ]]; then
-      printf 'Usage: run_sim.sh lab [peers]\n' >&2
+      printf 'Usage: run_sim.sh lab [peers|native|identity]\n' >&2
       exit 2
     fi
     state=$(mktemp -d /tmp/espsim.XXXXXX)
     trap 'rm -rf -- "$state"' EXIT
     printf '127.0.0.1 localhost\n10.77.29.1 zephyr-headscale.test\n::1 localhost\n' > "$state/hosts"
     out="$app/acceptance/esp-emu-headscale-${state##*.}"
+    if [[ ${1:-} == identity ]]; then
+      # The test reboots with a writable copy of flash containing test node
+      # keys. Keep it in the disposable Linux directory, not the worktree.
+      lab_args=(--out "$state/identity")
+    else
+      lab_args+=(--tap --state "$state/node" --out "$out")
+    fi
     unshare -Urnm --propagation private bash -e -c '
       parent=$1; hosts=$2; shift 2
       test "$(readlink /proc/self/ns/mnt)" != "$parent"
@@ -114,16 +126,19 @@ case "$mode" in
       ip link set tap0 up
       ip addr add 8.8.8.8/32 dev lo
       exec "$@"
-    ' bash "$(readlink /proc/self/ns/mnt)" "$state/hosts" python3 -B "$app/tests/run_esp_emu_headscale.py" \
+    ' bash "$(readlink /proc/self/ns/mnt)" "$state/hosts" python3 -B "$runner" \
       --parent-netns "$(readlink /proc/self/ns/net)" --emu "$emu" --headscale "$overlay/headscale" \
-      --tap "${peer_args[@]}" \
       --image "$PWD/virtual-flash.bin" --elf "$PWD/esp32s3_tail_console.elf" \
       --ca "$lab/ca.pem" --server-cert "$lab/tls.pem" --server-key "$lab/tls.key" \
-      --state "$state/node" --out "$out"
+      "${lab_args[@]}"
+    if [[ ${1:-} == identity ]]; then
+      mkdir -- "$out"
+      cp -- "$state/identity/summary.json" "$out/summary.json"
+    fi
     printf 'Simulation evidence: %s/summary.json\n' "$out"
     ;;
   help|-h|--help)
-    printf '%s\n' 'run_sim.sh lab-build | lab [peers]' 'run_sim.sh site-build' \
+    printf '%s\n' 'run_sim.sh lab-build | lab [peers|native|identity]' 'run_sim.sh site-build' \
       'run_sim.sh site --login-server HTTPS_URL --allow-peer TAILNET_IPV4 [--reuse] [--check]' \
       'site prompts for the one-time enrollment key unless --reuse is specified.'
     ;;

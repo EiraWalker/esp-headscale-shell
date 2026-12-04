@@ -116,6 +116,7 @@ def main():
         executable = root / ("test.exe" if os.name == "nt" else "test")
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
                         str(HERE / "test_tail_runtime.c"), str(HERE.parent / "main" / "board_console.c"),
+                        str(HERE.parent / "main" / "provision.c"),
                         "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
 

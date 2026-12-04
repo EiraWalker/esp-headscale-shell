@@ -21,13 +21,38 @@ The ESP-IDF build uses `PrepareMicroLink.cmake` to adapt the pinned upstream sou
 | Surface | Contract |
 | --- | --- |
 | Native USB Serial/JTAG | `esp-idf> ` prompt, board-native editing, and the existing board commands. No network enrollment is needed for USB. The same native prompt is used over Wi-Fi, BLE and Tailnet Telnet. The transparent Blue Pill MSH prompt is unchanged. |
-| Wi-Fi / existing shell | `xiangyu804` 2.4 GHz, DHCP, RAM-only provisioning; independent 32-byte LAN PSK. Keep the legacy and native negotiated TLS shell on TCP 2323, bound to STA IPv4. |
+| Wi-Fi / existing shell | Configure a 2.4 GHz SSID over USB with `wifi connect`. Wi-Fi configuration stays in RAM. The existing TCP 2323 LAN shell still requires a separate PSK and binds to the STA interface. |
 | Direct Tailnet node | MicroLink connects from the board to the configured HTTPS Headscale controller; the board owns its VPN IPv4 and stores node identity in NVS. No proxy, subnet advertisement, Funnel, ESPHome telemetry, or config-web-server. |
-| Overlay services | Telnet TCP 23 and read-only HTTP TCP 80 (`/`, `/healthz`), only on the authenticated overlay. Do not assume this third-party WireGuard client implements the full Tailscale per-port filter: require the provisioned allowed peer and the overlay ingress boundary locally. |
-| Android BLE terminal | Preserve USB arming, volatile Secure Connections passkey pairing, the existing GATT wire contract and transport-local editor. |
+| Overlay services | Telnet TCP 23 and read-only HTTP TCP 80 (`/`, `/healthz`), bound to WireGuard only. The explicitly configured Shell peer has the same command permissions as physical USB. The firmware does not implement Headscale ACLs or grants. |
+| Android BLE terminal | Requires explicit arming from an admin console. Preserves volatile Secure Connections passkey pairing, the existing GATT wire contract, and transport-local editor. |
 | Remote RT-Thread MSH | ESP32-S3 BLE central → 大熊智能 DX32-PM1AT → Blue Pill USART1 → original MSH. The TCP connection is bound to one BLE session; disconnect and USB rearm cannot move an old socket to a new link. Host- and emulator-tested; physical module not yet verified. |
 
-`provision-board.py` is a local USB client only. It does not bind a TCP listener. Its `wifi` subcommand can reuse an explicitly selected pre-existing DPAPI profile; its `tailnet` subcommand takes the controller's HTTPS URL and one allowed Tailnet peer IP, prompts locally for the enrollment key and sends a no-echo USB frame. The acceptance scope for this migration is simulation only: no hardware flash, physical-radio validation, or production Headscale access is required. The following commands are operational reference, not part of the acceptance run:
+### Configure the network from USB or Tailnet Shell
+
+Use the native USB console for initial enrollment and recovery. An already admitted Tailnet Shell can run the same commands. Use a terminal with local echo off. No Python provisioner is required to connect Wi-Fi or enroll in Headscale:
+
+```text
+wifi scan
+wifi connect "My 2.4 GHz AP"
+wifi status
+headscale login-server https://headscale.example.net
+headscale authkey
+headscale up
+headscale status
+headscale peers
+```
+
+Enter the Wi-Fi password and the PreAuthKey only at their hidden prompts. Use `Ctrl+C` to cancel. `wifi status` shows the result after `wifi connect` queues a connection attempt. `headscale status` shows progress after `headscale up`. Use `wifi disconnect` to stop automatic reconnection, then `wifi reconnect` to use the current Wi-Fi configuration. Use `headscale down` to stop the client or `headscale reconnect` to restart it. `wifi help` and `headscale help` list all commands. Commands that change or stop either connection can end the current Tailnet Shell session. Use USB if the network does not come back. LAN TLS and Android BLE Shell do not gain admin commands. BLE/DX32 pairing passkeys still appear only on physical USB.
+
+The new configuration is volatile. MicroLink retains its existing node identity in NVS. The native commands do not enable LAN TLS or Tailnet listeners without the existing independent PSK or allowed-peer configuration. **Headscale ACLs and grants are not enforced by this MicroLink build.** The existing one-peer listener admission check is separate: it allows one explicitly provisioned Tailnet IPv4 on the WireGuard interface. It does not implement controller ACL rules, block peer connections at the WireGuard layer, or change the server policy.
+
+Set `headscale login-server` before entering a PreAuthKey. `headscale up` passes a staged key to MicroLink; without one, it attempts to reconnect using the enrolled identity saved for that HTTPS controller. If no matching enrollment is saved, `headscale status` asks you to enter a key with `headscale authkey`. A change of controller clears the staged key. After a confirmed enrollment, subsequent connections do not require re-entering that key.
+
+An upgrade from firmware that did not record the enrollment's controller needs a valid PreAuthKey once to confirm the existing identity. This does not erase the saved keys. To change controllers after using MicroLink in the current boot, stop the client and restart the board before configuring the other controller.
+
+`headscale peers` shows MicroLink's local peer table, not a live reachability probe. Control-plane online state can be unknown; a trusted DISCO path and a peer's home DERP region describe different things and do not guarantee that application traffic is flowing.
+
+`provision-board.py` remains a local USB compatibility tool. Its `wifi` subcommand accepts an existing DPAPI profile for Wi-Fi and the LAN PSK. Its `tailnet` subcommand accepts an HTTPS controller and one allowed Tailnet IPv4. The following commands are operational reference. They are not required for the native USB workflow:
 
 ```text
 python esp-idf/provision-board.py --port COM_PORT wifi --existing-profile PATH_TO_DPAPI_FILE
@@ -42,7 +67,7 @@ The LAN client still upgrades with `:terminal-v1`; `Ctrl+]` remains local to the
 
 The manufacturer's **DX32-PM1AT Bluetooth Module Technical Manual V1.1**, dated 2026-06-06, is available on the [support page](https://www.bluetoothdx.com/support.html). Sections 23–25 specify **service `FFE0`, write `FFE1` (ESP32-S3 to UART), notify `FFE2` (UART to ESP32-S3)**. These directions are module-specific; do not use a profile for a similarly named module. `AT+PAIR` in §28 selects automatic matching modes and does not establish LE authentication. No AT settings were changed on real hardware.
 
-Use the DX32's verified BLE peripheral address and GAP address type; a broadcast name is not trusted identity. Connect 3.3 V logic using Blue Pill `PA9 / USART1_TX` to module `RX`, module `TX` to `PA10 / USART1_RX`, and common ground. Verify the module is in peripheral transparent mode with UART 115200 8N1 before attaching it; confirm that module diagnostic output is disabled in the actual configuration. Do not use the SC8 sensor's USART2 or parallel-drive the same UART. The intended workflow requires a deliberate one-session USB arm, then one allowed Tailnet peer consumes the raw MSH stream on TCP `2324` (not LAN, not the board's native Telnet port). Only the embedded Blue Pill interprets backspace, line endings, Ctrl+C and command history. The optional `--allow-unsecured-ble` is not equivalent to trusted BLE; it permits an unauthenticated last hop and should only be used for a controlled local bring-up if the module cannot authenticate. It does not change Android BLE Shell security.
+Use the DX32's verified BLE peripheral address and GAP address type; a broadcast name is not trusted identity. Connect 3.3 V logic using Blue Pill `PA9 / USART1_TX` to module `RX`, module `TX` to `PA10 / USART1_RX`, and common ground. Verify the module is in peripheral transparent mode with UART 115200 8N1 before attaching it; confirm that module diagnostic output is disabled in the actual configuration. Do not use the SC8 sensor's USART2 or parallel-drive the same UART. The intended workflow requires a deliberate one-session arm from an admin console, then one allowed Tailnet peer consumes the raw MSH stream on TCP `2324` (not LAN, not the board's native Telnet port). Only the embedded Blue Pill interprets backspace, line endings, Ctrl+C and command history. The optional `--allow-unsecured-ble` is not equivalent to trusted BLE; it permits an unauthenticated last hop and should only be used for a controlled local bring-up if the module cannot authenticate. It does not change Android BLE Shell security.
 
 ```text
 python esp-idf/provision-board.py --port COM_PORT msh --address DX32_BLE_MAC --address-type public
@@ -53,6 +78,8 @@ This command's arm acknowledgment is not a BLE connection or a working MSH promp
 ### Simulator / host checks
 
 See the [simulation runbook](SIMULATION.md) for tool setup, isolated Headscale tests, and the interactive site simulator.
+
+With the pinned client fetched and CMake, Ninja, and the host C compiler on `PATH`, run `python3 -B tests/test_headscale_peers.py` from `esp-idf/` to verify the generated peer snapshot and USB output against peer updates and removal.
 
 Run `bash tests/run_host_acceptance.sh` from `esp-idf/` with a host C compiler and Python 3. For the actual image's USB boot, virtual WPA/DHCP and LAN TLS-PSK wire checks, use Espressif `esp-emu` v1.3.0 and Python 3.13+ with TLS-PSK support:
 

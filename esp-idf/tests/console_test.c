@@ -2,6 +2,7 @@
 #include "../main/board_console.h"
 #include "../main/board_network_commands.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -457,6 +458,7 @@ struct net_fixture {
     board_net_request_t requests[16];
     size_t count;
     uint64_t now;
+    char server[64];
 };
 
 static void net_clock(void *ctx, board_console_status_t *status)
@@ -468,6 +470,14 @@ static int record_net(void *ctx, const board_net_request_t *request,
                       board_net_line_fn emit, void *emit_ctx)
 {
     struct net_fixture *f = ctx;
+    if (request->command == BOARD_NET_HEAD_KEY_TARGET) {
+        if (!f->server[0]) return -ENOENT;
+        emit(emit_ctx, f->server);
+        return 0;
+    }
+    if (request->command == BOARD_NET_HEAD_URL)
+        snprintf(f->server, sizeof(f->server), "%.63s", request->value);
+    if (request->command == BOARD_NET_HEAD_KEY && strcmp(request->key_server, f->server)) return -ECANCELED;
     CHECK(f->count < sizeof(f->requests) / sizeof(f->requests[0]));
     f->requests[f->count++] = *request;
     if (request->command == BOARD_NET_HEAD_PEERS) emit(emit_ctx, "No known peers");
@@ -496,18 +506,23 @@ static void test_network_management_usb_dispatch_and_hidden_input(void)
     stream(&usb, "wifi connect \"12345678901234567890123456789012\"\n\n");
     CHECK(f.count == 2 && strlen(f.requests[1].ssid) == 32 && f.requests[1].value[0] == 0);
     stream(&usb, "wifi connect \"123456789012345678901234567890123\"\n");
+    stream(&usb, "headscale authkey\n");
+    CHECK(f.count == 2 && strstr(cap.data, "Set headscale login-server before headscale authkey"));
+    CHECK(!strstr(cap.data, "PreAuthKey (hidden)"));
+    stream(&usb, "headscale login-server https://controller.test:8443\n");
     stream(&usb, "headscale authkey\nfixture-cancel\x03");
     stream(&usb, "headscale authkey\nfixture-timeout");
     f.now += 30000;
     CHECK(board_console_poll(&usb));
     stream(&usb, "fixture-late\r");
     stream(&usb, "\nwifi connect AP\nshort\nheadscale authkey\n\n");
-    CHECK(f.count == 2 && strstr(cap.data, "timed out") && strstr(cap.data, "cancelled"));
-    stream(&usb, "headscale authkey\nfixture-head-key\nheadscale login-server https://controller.test:8443\n");
-    CHECK(f.count == 4 && f.requests[2].command == BOARD_NET_HEAD_KEY);
-    CHECK(strcmp(f.requests[2].value, "fixture-head-key") == 0);
-    CHECK(f.requests[3].command == BOARD_NET_HEAD_URL);
-    CHECK(strcmp(f.requests[3].value, "https://controller.test:8443") == 0);
+    CHECK(f.count == 3 && strstr(cap.data, "timed out") && strstr(cap.data, "cancelled"));
+    stream(&usb, "headscale authkey\nfixture-head-key\n");
+    CHECK(f.count == 4 && f.requests[2].command == BOARD_NET_HEAD_URL);
+    CHECK(strcmp(f.requests[2].value, "https://controller.test:8443") == 0);
+    CHECK(f.requests[3].command == BOARD_NET_HEAD_KEY);
+    CHECK(strcmp(f.requests[3].key_server, "https://controller.test:8443") == 0);
+    CHECK(strcmp(f.requests[3].value, "fixture-head-key") == 0);
     stream(&usb, "wifi scan\nwifi disconnect\nwifi reconnect\nwifi status\nheadscale up\n"
                  "headscale down\nheadscale status\nheadscale peers\nheadscale reconnect\nhistory\n");
     const enum board_net_command expected[] = {
@@ -518,6 +533,26 @@ static void test_network_management_usb_dispatch_and_hidden_input(void)
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) CHECK(f.requests[4+i].command == expected[i]);
     CHECK(strstr(cap.data, "No known peers"));
     CHECK(!strstr(cap.data, "private-password") && !strstr(cap.data, "fixture-"));
+}
+
+static void test_authkey_capture_stays_bound_across_admin_sessions(void)
+{
+    struct capture local = {0}, remote = {0};
+    struct net_fixture f = {0};
+    board_console_t usb, tail;
+    const board_console_hooks_t hooks = {.network_command = record_net, .read_status = net_clock};
+    board_console_init(&usb, collect, &local, BOARD_CONSOLE_PHYSICAL_USB, NULL, &hooks, &f);
+    board_console_init(&tail, collect, &remote, BOARD_CONSOLE_AUTHORIZED_TAILNET, NULL, &hooks, &f);
+    stream(&usb, "headscale login-server https://first.test\nheadscale authkey\n");
+    CHECK(f.count == 1 && strstr(local.data, "PreAuthKey (hidden)"));
+    stream(&tail, "headscale login-server https://second.test\n");
+    stream(&usb, "fixture-stale-key\n");
+    CHECK(f.count == 2 && strstr(local.data, "Login server changed; run headscale authkey again"));
+    CHECK(!strstr(local.data, "fixture-stale-key") && !strstr(remote.data, "fixture-stale-key"));
+    stream(&usb, "headscale authkey\nfixture-fresh-key\n");
+    CHECK(f.count == 3 && f.requests[2].command == BOARD_NET_HEAD_KEY);
+    CHECK(strcmp(f.requests[2].key_server, "https://second.test") == 0);
+    CHECK(!strstr(local.data, "fixture-fresh-key"));
 }
 
 static void test_authorized_tailnet_has_usb_command_permissions(void)
@@ -563,6 +598,7 @@ int main(void)
     test_authorized_tailnet_has_usb_command_permissions();
     test_network_management_is_discoverable_on_usb();
     test_network_management_usb_dispatch_and_hidden_input();
+    test_authkey_capture_stays_bound_across_admin_sessions();
     test_prompt_echo_and_enter();
     test_legacy_policy_and_shared_value();
     test_status_net_uptime_and_version_wire_format();

@@ -20,7 +20,7 @@ import subprocess as sp
 import threading
 import time
 
-from run_esp_emu_lan import FATAL, PASSWORD, READY, SSID, SUBNET, digest
+from run_esp_emu_lan import FATAL, GUEST, PASSWORD, READY, SSID, SUBNET, digest
 from test_lan_wire import KEY
 
 DOMAIN = 'zephyr-headscale.test'
@@ -307,6 +307,86 @@ def provision(proc, serial, frame):
     assert frame.hex().encode() not in output, 'Wi-Fi frame was echoed'
 
 
+def native_command(proc, serial, line, reply, timeout=15):
+    offset = serial.stat().st_size
+    feed(proc, line + b'\n')
+    return marker(proc, serial, reply, timeout, after=offset)
+
+
+def native_sta(proc, serial, address):
+    deadline = time.monotonic() + 45
+    term = b' ipv4=' + address + b' '
+    while time.monotonic() < deadline:
+        response = native_command(proc, serial, b'board net', re.compile(rb'NET state=[^\r\n]+\r?\n'))
+        if term in response:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f'native Wi-Fi did not report IPv4 {address.decode()}')
+
+
+def provision_native(proc, serial, token):
+    native_command(proc, serial, b'headscale login-server http://invalid.test', b'Invalid network configuration')
+    native_command(proc, serial, f'wifi connect "{SSID}"'.encode(), b'Wi-Fi password (hidden')
+    native_command(proc, serial, PASSWORD.encode(), b'Network request queued')
+    native_sta(proc, serial, GUEST.encode())
+    native_command(proc, serial, f'headscale login-server {LOGIN}'.encode(), b'Network request queued')
+    native_command(proc, serial, b'headscale authkey', b'Headscale PreAuthKey (hidden)')
+    native_command(proc, serial, token.encode(), b'Network request queued')
+    native_command(proc, serial, b'headscale up', b'Network request queued')
+
+
+def check_native_lifecycle(proc, serial, vpn):
+    native_command(proc, serial, b'wifi status', b'Wi-Fi: connected;')
+    native_command(proc, serial, b'headscale status', b'legacy listener policy=closed')
+    native_command(proc, serial, b'headscale peers',
+                   re.compile(rb'(?:No known Tailnet peers|No Tailnet peers observed in the current session)'))
+    scan = native_command(proc, serial, b'wifi scan', re.compile(rb'Wi-Fi scan:[^\r\n]+\r?\n'), timeout=25)
+    expected_ap = rb'Wi-Fi AP "%s" RSSI=-\d+ dBm channel=\d+ auth=WPA2-PSK' % re.escape(SSID.encode())
+    ap = re.search(expected_ap, scan)
+    ack = scan.find(b'Network request queued\r\nesp-idf> ')
+    assert ap, 'scan did not report the virtual AP and its radio details'
+    assert 0 <= ack < ap.start() < scan.index(b'Wi-Fi scan: '), 'scan notices did not follow the USB acknowledgement'
+    assert b'Wi-Fi scan: complete; 1/1 APs shown' in scan
+    native_sta(proc, serial, GUEST.encode())
+    native_command(proc, serial, b'headscale down', b'Network request queued')
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        response = native_command(proc, serial, b'headscale status', re.compile(rb'Headscale:[^\r\n]+\r?\n'))
+        if b'Headscale: down' in response:
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError('headscale down did not reach the down state')
+    address = f'BOARD TAILNET address {vpn}'.encode()
+    native_command(proc, serial, b'headscale reconnect', address, timeout=65)
+    native_command(proc, serial, b'wifi disconnect', b'Network request queued')
+    native_sta(proc, serial, b'0.0.0.0')
+    # Check again after the old periodic reconnect interval.
+    time.sleep(6)
+    response = native_command(proc, serial, b'board net', re.compile(rb'NET state=[^\r\n]+\r?\n'))
+    assert b' ipv4=0.0.0.0 ' in response, 'STA automatically reconnected after manual disconnect'
+    native_command(proc, serial, b'wifi status', b'Wi-Fi: disconnected (auto-retry disabled)')
+    offset = serial.stat().st_size
+    native_command(proc, serial, b'wifi reconnect', b'Network request queued')
+    native_sta(proc, serial, GUEST.encode())
+    marker(proc, serial, address, timeout=65, after=offset)
+
+
+def check_native_peers(proc, serial, peers):
+    row = (rb'(?m)^%s "[^\r\n]+" control=(?:online|offline|unknown) DISCO-direct=(?:trusted|unconfirmed) '
+           rb'DERP-home=(?:\d+|unknown)(?:; DERP fallback requested)?\r?$')
+    expected = [re.compile(row % re.escape(str(ip).encode())) for ip, _, _ in peers.values()]
+
+    def observed():
+        response = native_command(proc, serial, b'headscale peers',
+                                  re.compile(rb'(?:Known Tailnet peers \([^\r\n]+\):|No known Tailnet peers)\r?\n'
+                                             rb'(?:[^\r\n]*\r?\n)*?esp-idf> '))
+        return all(pattern.search(response) for pattern in expected)
+
+    wait_for('both enrolled peers in USB Headscale status', observed, seconds=25)
+    print('USB Headscale peers PASS: both known addresses and available connection metadata', flush=True)
+
+
 def recv_exact(conn, n):
     data = bytearray()
     while len(data) < n:
@@ -388,6 +468,42 @@ def check_overlay(allowed, denied, vpn):
         denied_results[port] = 'TCP accepted, service returned no application bytes'
     print('Other Tailnet peer reached TCP but was denied application traffic', flush=True)
     return denied_results
+
+
+def check_tailnet_admin(proxy, vpn):
+    def read_reply(conn, needle):
+        data = bytearray()
+        end = time.monotonic() + 28
+        while needle not in data and len(data) < 8192 and time.monotonic() < end:
+            conn.settimeout(max(0.01, end - time.monotonic()))
+            part = conn.recv(512)
+            if not part:
+                break
+            data.extend(part)
+        assert needle in data, f'Tailnet admin reply did not contain {needle!r}'
+        return data
+
+    with peer_socket(proxy, vpn, 23) as (status, conn):
+        assert not status
+        read_reply(conn, b'esp-idf> ')
+        conn.sendall(b'board --help\r\n')
+        help_text = read_reply(conn, b'ble - Arm BLE shell pairing')
+        assert b'msh - Start no-echo' in help_text
+        conn.sendall(b'wifi status\r\n')
+        read_reply(conn, b'Wi-Fi: connected;')
+        conn.sendall(b'headscale status\r\n')
+        read_reply(conn, f'Tailnet IPv4={vpn};'.encode())
+        conn.sendall(b'headscale authkey\r\n')
+        read_reply(conn, b'Headscale PreAuthKey (hidden): ')
+        conn.sendall(b'lab-test-cancelled-value\x03')
+        response = read_reply(conn, b'Network input cancelled\r\nesp-idf> ')
+        assert b'lab-test-cancelled-value' not in response, 'Tailnet hidden input was echoed'
+        conn.sendall(b'wifi scan\r\n')
+        scan = read_reply(conn, b'Wi-Fi scan: complete; 1/1 APs shown')
+        ap = re.search(rb'Wi-Fi AP "%s" RSSI=-\d+ dBm channel=\d+ auth=WPA2-PSK' % re.escape(SSID.encode()), scan)
+        ack = scan.find(b'Network request queued\r\nesp-idf> ')
+        assert ap and 0 <= ack < ap.start(), 'missing scan acknowledgement or peer-specific results'
+    print('Tailnet admin PASS: help parity, live status, hidden input and asynchronous Wi-Fi scan', flush=True)
 
 
 def check_control_restart(out, stack, emu, serial, hs, prefix, ca, env, peers, vpn, invoke):
@@ -666,7 +782,10 @@ def new_peers(args, stack, enroll_key, env, host):
                 raise RuntimeError(f'{name} failed to enroll: {exc.stderr.decode(errors="replace")}') from None
         finally:
             keyfile.unlink()
-        assigned = json.loads(sp.check_output(run_cli + ['status', '--json'], env=env, timeout=8))['TailscaleIPs']
+        # Only local addresses are needed at enrollment. Full status also
+        # queries the userspace engine while the daemon is still warming up.
+        assigned = json.loads(sp.check_output(run_cli + ['status', '--json', '--peers=false'],
+                                              env=env, timeout=8))['TailscaleIPs']
         ip = ipaddress.ip_address(assigned[0])
         assert ip in IP_PREFIX
         peers[name] = (ip, proxy_port, run_cli)
@@ -697,15 +816,25 @@ def check_peer_readiness(peers, vpn, env, out, *, derp_only=False):
             wait_for(name + ' netmap peer' + (' with correct home DERP' if derp_only else ''), ready, seconds=15)
         finally:
             (out / f'{name}-peer-before-traffic.json').write_text(json.dumps(last) + '\n', encoding='utf-8')
+
+
+def prime_overlay(peers, vpn, env, out, *, derp_only=False):
+    # An initial probe starts WireGuard handshakes before the firmware
+    # listener can bind its up, link-ready tunnel interface.
     cli = peers['allowed'][2]
     with (out / 'peer-ping.log').open('xb') as f:
         for icmp in (False, True):
             opts = ['--icmp'] if icmp else (['--until-direct=false'] if derp_only else [])
-            result = sp.run(cli + ['ping', '--c=2', '--timeout=3s', *opts, str(vpn)],
-                            env=env, stdout=f, stderr=sp.STDOUT, check=False, timeout=10)
-            print(f'{"WireGuard ICMP" if icmp else "DISCO"} probe exit: {result.returncode}', flush=True)
+            try:
+                result = sp.run(cli + ['ping', '--c=2', '--timeout=3s', *opts, str(vpn)],
+                                env=env, stdout=f, stderr=sp.STDOUT, check=False, timeout=10)
+                rc = result.returncode
+            except sp.TimeoutExpired:
+                f.write(b'Tailscale LocalAPI ping timed out\n')
+                rc = 124
+            print(f'{"WireGuard ICMP" if icmp else "DISCO"} probe exit: {rc}', flush=True)
             if derp_only:
-                assert result.returncode == 0, 'relay probe failed; see peer-ping.log'
+                assert rc == 0, 'relay probe failed; see peer-ping.log'
     if derp_only:
         assert f'via DERP({DERP_REGION})'.encode() in (out / 'peer-ping.log').read_bytes()
 
@@ -792,6 +921,7 @@ def main():
     ap.add_argument('--parent-netns', required=True, help='readlink /proc/self/ns/net before unshare')
     ap.add_argument('--tailscale', type=Path, help='opt in to data-plane tests with adjacent tailscaled binary')
     ap.add_argument('--tap', action='store_true', help='use a private tap0 instead of the user-mode NAT backend')
+    ap.add_argument('--native-commands', action='store_true', help='use USB wifi/headscale commands and verify reconnects')
     ap.add_argument('--derp-only', action='store_true', help='block direct UDP within the private TAP namespace')
     ap.add_argument('--control-restart', action='store_true', help='restart the owned private Headscale/DERP process once')
     ap.add_argument('--gdb', type=Path, help='opt in to a read-only listener snapshot in the isolated TAP lab')
@@ -802,6 +932,8 @@ def main():
     args = ap.parse_args()
     if not __debug__:
         ap.error('enabled assertions are required')
+    if args.native_commands and args.tailscale:
+        ap.error('native enrollment does not configure an allowed remote peer; run this without --tailscale')
     if args.gdb and not (args.tap and args.tailscale):
         ap.error('--gdb requires the isolated TAP peer lab')
     if args.derp_only and not (args.tap and args.tailscale):
@@ -844,6 +976,7 @@ def main():
     spec.loader.exec_module(board)
     counts = {}
     paths = {name: getattr(args, name) for name in ('headscale', 'emu', 'image', 'elf', 'ca', 'server_cert')}
+    paths[Path(__file__).name] = Path(__file__)
     if args.tailscale:
         paths['tailscale'] = args.tailscale.resolve(strict=True)
         paths['tailscaled'] = paths['tailscale'].with_name('tailscaled')
@@ -910,17 +1043,20 @@ def main():
                 serial, log = stack.enter_context(msh.console_capture(serial_path, mask_passkey=True))
             emu = stack.enter_context(owned(argv, log, stdin=sp.PIPE, env=env))
             marker(emu, serial, b'esp-idf> ')
-            provision(emu, serial, board.wifi_frame(SSID, PASSWORD, KEY))
-            print('Virtual WPA2/DHCP and USB LAN provisioning passed', flush=True)
-            feed(emu, b'board tailnet\n')
-            marker(emu, serial, b'TAILNET READY')
-            allowed_ip = str(peers['allowed'][0]) if peers else '100.70.0.254'
-            frame = board.tail_frame(LOGIN, allowed_ip, token)
-            feed(emu, frame.hex().encode() + b'\n')
-            output = marker(emu, serial, b'TAILNET accepted; credentials volatile')
-            assert frame.hex().encode() not in output and token.encode() not in output
-            print('Firmware accepted local HTTPS enrollment frame (no echo)', flush=True)
-            output = marker(emu, serial, b'BOARD TAILNET address ', timeout=50)
+            if args.native_commands:
+                provision_native(emu, serial, token)
+            else:
+                provision(emu, serial, board.wifi_frame(SSID, PASSWORD, KEY))
+                print('Virtual WPA2/DHCP and USB LAN provisioning passed', flush=True)
+                feed(emu, b'board tailnet\n')
+                marker(emu, serial, b'TAILNET READY')
+                allowed_ip = str(peers['allowed'][0]) if peers else '100.70.0.254'
+                frame = board.tail_frame(LOGIN, allowed_ip, token)
+                feed(emu, frame.hex().encode() + b'\n')
+                output = marker(emu, serial, b'TAILNET accepted; credentials volatile')
+                assert frame.hex().encode() not in output and token.encode() not in output
+                print('Firmware accepted local HTTPS enrollment frame (no echo)', flush=True)
+            output = marker(emu, serial, re.compile(rb'BOARD TAILNET address [\d.]+\r?\n'), timeout=60)
             matches = re.findall(rb'BOARD TAILNET address ([\d.]+)\r?\n', output)
             assert matches
             vpn = ipaddress.ip_address(matches[-1].decode())
@@ -930,8 +1066,23 @@ def main():
             assert vpn in IP_PREFIX and str(vpn) in ours[0]['ip_addresses']
             assert counts[53] and counts[123]
             print(f'Native HTTPS Headscale enrollment PASS: {vpn}', flush=True)
+            if args.native_commands:
+                check_native_lifecycle(emu, serial, vpn)
+                again = json.loads(invoke('nodes', 'list', '-o', 'json'))
+                assert len(again) == 1 and again[0]['id'] == ours[0]['id']
+                transcript = serial.read_bytes()
+                assert token.encode() not in transcript and PASSWORD.encode() not in transcript
+                assert b'Tailnet Telnet/HTTP listeners ready' not in transcript
+                coverage = 'Native USB Wi-Fi/Headscale lifecycle and isolated enrollment; no remote listener or physical RF'
+                print('USB Wi-Fi/Headscale lifecycle PASS: hidden input, manual disconnect, repeated reconnect, same node', flush=True)
             if peers:
-                check_peer_readiness(peers, vpn, env, args.out, derp_only=args.derp_only)
+                check_native_peers(emu, serial, peers)
+                # Route-selection experiments need the reference client's
+                # engine metadata. The ordinary peer test gates on actual
+                # socket replies, not the optional status snapshot.
+                if args.derp_only or args.control_restart:
+                    check_peer_readiness(peers, vpn, env, args.out, derp_only=args.derp_only)
+                prime_overlay(peers, vpn, env, args.out, derp_only=args.derp_only)
                 marker(emu, serial, b'Tailnet Telnet/HTTP listeners ready', timeout=12)
                 if gdb_port is not None:
                     verify_listener_snapshot(observe_listeners(args, gdb_port, env), vpn, raw_open=False)
@@ -962,6 +1113,8 @@ def main():
                                 if args.blue_pill else 'WireGuard Telnet/HTTP and TCP/2324↔NimBLE↔GATT capture replay; no physical RF')
                 if drops is not None:
                     relay = verify_relay(peers, vpn, env, drops)
+                check_tailnet_admin(peers['allowed'][1], vpn)
+                coverage += '; admitted Tailnet admin commands exercised'
             assert emu.poll() is None and not FATAL.search(serial.read_bytes())
             assert inputs == {name: digest(path) for name, path in paths.items()}
         if msh_result:

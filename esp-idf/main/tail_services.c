@@ -417,7 +417,8 @@ static bool telnet_drain(struct telnet *tn)
 #define HTTP_HEADER_TIMEOUT_US INT64_C(3000000)
 #define SERVICE_POLL_US 50000
 #define SERVICE_RETRY_MS 500
-#define SERVICE_STACK 6144
+/* The Telnet worker also owns the admin editor and scan/peer replies. */
+#define SERVICE_STACK 8192
 #define TAG "tail_services"
 
 struct service_policy {
@@ -440,6 +441,7 @@ struct service_client {
 struct shell_client {
     struct service_client io;
     board_console_t console;
+    board_admin_session_t admin;
     struct telnet telnet;
 };
 
@@ -636,8 +638,19 @@ static bool receive_shell(struct shell_client *shell)
 {
     uint8_t data[128];
     const ssize_t n = recv(shell->io.fd, data, sizeof(data), MSG_DONTWAIT);
-    return n > 0 ? telnet_input(&shell->telnet, data, (size_t)n) && telnet_drain(&shell->telnet) :
-                   n < 0 && transient_recv();
+    if (n <= 0) return n < 0 && transient_recv();
+    const bool ok = telnet_input(&shell->telnet, data, (size_t)n) && telnet_drain(&shell->telnet);
+    board_secret_clear(data, sizeof(data));
+    if (ok) board_admin_ack(&shell->admin);
+    return ok;
+}
+
+static void close_shell(struct shell_client *shell)
+{
+    if (shell->io.fd < 0) return;
+    close_fd(&shell->io.fd);
+    board_secret_clear(&shell->admin, sizeof(shell->admin));
+    board_secret_clear(&shell->console, sizeof(shell->console));
 }
 
 static int accept_peer(int listener, const struct service_policy *p, bool busy)
@@ -763,7 +776,7 @@ static void service_worker(void *arg)
             close_fd(&http);
             close_fd(&telnet);
             close_fd(&web.fd);
-            close_fd(&shell.io.fd);
+            close_shell(&shell);
         }
         if (!usable) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SERVICE_RETRY_MS));
@@ -800,7 +813,7 @@ static void service_worker(void *arg)
                 close_fd(&http);
                 close_fd(&telnet);
                 close_fd(&web.fd);
-                close_fd(&shell.io.fd);
+                close_shell(&shell);
                 close_raw(&raw);
             }
             continue;
@@ -808,7 +821,7 @@ static void service_worker(void *arg)
         if (web.fd >= 0 && esp_timer_get_time() >= deadline) {
             close_fd(&web.fd);
         }
-        if ((!rc && raw.io.fd < 0) || !generation_live(p.generation) ||
+        if ((!rc && raw.io.fd < 0 && shell.io.fd < 0) || !generation_live(p.generation) ||
             !get_wg(p.vpn, &wg) || !same_wg(&active, &wg)) {
             continue;
         }
@@ -817,8 +830,10 @@ static void service_worker(void *arg)
         if (web.fd >= 0 && FD_ISSET(web.fd, &readable) && !receive_http(&web, &input, deadline)) {
             close_fd(&web.fd);
         }
-        if (shell.io.fd >= 0 && FD_ISSET(shell.io.fd, &readable) && !receive_shell(&shell)) {
-            close_fd(&shell.io.fd);
+        if (shell.io.fd >= 0 &&
+            ((FD_ISSET(shell.io.fd, &readable) && !receive_shell(&shell)) ||
+             !board_admin_poll(&shell.admin, &shell.console) || !telnet_drain(&shell.telnet))) {
+            close_shell(&shell);
         }
         if (FD_ISSET(http, &readable)) {
             const int fd = accept_peer(http, &p, web.fd >= 0);
@@ -833,9 +848,10 @@ static void service_worker(void *arg)
             if (fd >= 0) {
                 shell.io = (struct service_client){.fd = fd, .generation = p.generation};
                 telnet_init(&shell.telnet, send_shell, &shell, feed_shell);
-                board_console_init(&shell.console, telnet_output, &shell.telnet, 0, &board_shared, &board_hooks, NULL);
+                board_console_init(&shell.console, telnet_output, &shell.telnet, BOARD_CONSOLE_AUTHORIZED_TAILNET,
+                                   &board_shared, &board_hooks, &shell.admin);
                 if (!board_console_prompt(&shell.console) || !telnet_drain(&shell.telnet)) {
-                    close_fd(&shell.io.fd);
+                    close_shell(&shell);
                 }
             }
         }

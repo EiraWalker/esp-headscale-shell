@@ -15,6 +15,12 @@ static struct netif wg = {.next = &lan, .name = {'w', 'g'}, .num = 7, .up = true
 struct netif *netif_list = &wg;
 board_console_shared_t board_shared;
 const board_console_hooks_t board_hooks = {0};
+void board_admin_ack(board_admin_session_t *session) { assert(!session->scan_ticket); }
+bool board_admin_poll(board_admin_session_t *session, board_console_t *console)
+{
+    assert(!session->scan_ticket);
+    return board_console_poll(console);
+}
 
 struct endpoint {
     bool open, nonblock, device, listener;

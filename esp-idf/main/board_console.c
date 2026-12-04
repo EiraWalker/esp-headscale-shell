@@ -406,6 +406,8 @@ static int network_request(board_console_t *c, const board_net_request_t *reques
     if (rc) {
         reply(c, "", rc == -EINVAL ? "Invalid network configuration" :
              rc == -EBUSY || rc == -EAGAIN ? "Network busy; try again" :
+             rc == -ECANCELED && request->command == BOARD_NET_HEAD_KEY ?
+                  "Login server changed; run headscale authkey again" :
              rc == -ENOENT ? "Network configuration missing" : "Network management unavailable");
     } else if (request->command != BOARD_NET_WIFI_STATUS && request->command != BOARD_NET_HEAD_STATUS &&
                request->command != BOARD_NET_HEAD_PEERS) {
@@ -456,6 +458,13 @@ static bool network_secret(void *ctx, board_console_t *c, uint8_t byte)
     return false;
 }
 
+static void remember_key_server(void *ctx, const char *server)
+{
+    board_net_request_t *request = ctx;
+    const size_t len = strlen(server);
+    if (len < sizeof(request->key_server)) memcpy(request->key_server, server, len + 1);
+}
+
 static int network_group(board_console_t *c, size_t argc, char **argv, bool has_control, bool legacy)
 {
     if (legacy || !is_admin(c)) {
@@ -488,6 +497,15 @@ static int network_group(board_console_t *c, size_t argc, char **argv, bool has_
         if (request.command == BOARD_NET_WIFI_CONNECT || request.command == BOARD_NET_HEAD_KEY) {
             if (!c->hooks || !c->hooks->network_command) return network_request(c, &request);
             const bool password = request.command == BOARD_NET_WIFI_CONNECT;
+            if (!password) {
+                const board_net_request_t target = {.command = BOARD_NET_HEAD_KEY_TARGET};
+                const int rc = c->hooks->network_command(c->hook_ctx, &target, remember_key_server, &request);
+                if (rc || !request.key_server[0]) {
+                    reply(c, "", rc == -ENOENT ? "Set headscale login-server before headscale authkey" :
+                                                "Could not read the Headscale login server");
+                    return rc ? rc : -EIO;
+                }
+            }
             board_console_status_t status;
             snapshot_status(c, &status);
             c->secret_started_ms = status.uptime_ms;

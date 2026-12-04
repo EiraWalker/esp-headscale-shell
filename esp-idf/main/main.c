@@ -4,9 +4,11 @@
 #include "ble_console.h"
 #include "dx32_bridge.h"
 #include "provision.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -17,13 +19,8 @@ static const char *TAG = "board";
 board_console_shared_t board_shared;
 static board_console_t usb;
 static SemaphoreHandle_t output_lock;
-static struct {
-    char hex[2*TAIL_FRAME_BYTES];
-    size_t used;
-    int64_t deadline;
-    bool overflow;
-} capture;
-enum usb_frame { USB_WIFI, USB_TAILNET, USB_MSH };
+static board_admin_session_t usb_admin;
+enum admin_frame { FRAME_WIFI, FRAME_TAILNET, FRAME_MSH };
 
 static void lock(void *lock) { (void)xSemaphoreTake(lock,portMAX_DELAY); }
 static void unlock(void *lock) { (void)xSemaphoreGive(lock); }
@@ -61,79 +58,73 @@ static const char *version(void *ctx)
     return version;
 }
 
-static bool begin_frame(board_console_t *c, const char *message)
+static bool begin_frame(board_admin_session_t *session, board_console_t *c, const char *message)
 {
-    board_secret_clear(&capture,sizeof(capture));
-    capture.deadline = esp_timer_get_time() + 30000000;
+    board_secret_clear(&session->frame, sizeof(session->frame));
+    session->frame.deadline = esp_timer_get_time() + 30000000;
     return board_console_write(c,message);
 }
 
 static bool wifi_begin(void *ctx, board_console_t *c)
 {
-    (void)ctx;
     if (board_wifi_provisioned()) {
         (void)board_console_write(c,"PROVISION already accepted; restart before another\r\n");
         return false;
     }
-    return begin_frame(c,"PROVISION READY\r\n");
+    return begin_frame(ctx,c,"PROVISION READY\r\n");
 }
 
 static bool tailnet_begin(void *ctx, board_console_t *c)
 {
-    (void)ctx;
-    return begin_frame(c,"TAILNET READY\r\n");
+    return begin_frame(ctx,c,"TAILNET READY\r\n");
 }
 
-static bool submit_frame(enum usb_frame mode)
+static bool submit_frame(const char *hex, size_t used, enum admin_frame mode)
 {
-    if (mode == USB_WIFI) return board_submit_wifi_frame(capture.hex,capture.used) == 0;
-    if (mode == USB_TAILNET) return board_submit_tail_frame(capture.hex,capture.used) == 0;
+    if (mode == FRAME_WIFI) return board_submit_wifi_frame(hex,used) == 0;
+    if (mode == FRAME_TAILNET) return board_submit_tail_frame(hex,used) == 0;
     struct board_msh_provision p;
-    return board_decode_msh(capture.hex,capture.used,&p) && ble_console_radio_idle() &&
+    return board_decode_msh(hex,used,&p) && ble_console_radio_idle() &&
         dx32_bridge_start(p.address,p.random_address,p.allow_unsecured) == 0;
 }
 
-static bool feed_frame(board_console_t *c, uint8_t byte, enum usb_frame mode)
+static bool feed_frame(board_admin_session_t *session, board_console_t *c, uint8_t byte, enum admin_frame mode)
 {
-    bool cancelled = byte == 3 || esp_timer_get_time() > capture.deadline;
+    bool cancelled = byte == 3 || esp_timer_get_time() > session->frame.deadline;
     if (cancelled || byte=='\r' || byte=='\n') {
         /* Ignore a leftover CRLF partner before the first hex character. */
-        if (!cancelled && !capture.used && !capture.overflow) return false;
-        bool ok = !cancelled && !capture.overflow && submit_frame(mode);
-        board_secret_clear(&capture,sizeof(capture));
-        const char *reply = mode == USB_WIFI ? (ok ? "PROVISION accepted; credentials volatile\r\n" : "PROVISION rejected\r\n") :
-            mode == USB_TAILNET ? (ok ? "TAILNET accepted; credentials volatile\r\n" : "TAILNET rejected\r\n") :
+        if (!cancelled && !session->frame.used && !session->frame.overflow) return false;
+        bool ok = !cancelled && !session->frame.overflow && submit_frame(session->frame.hex,session->frame.used,mode);
+        board_secret_clear(&session->frame, sizeof(session->frame));
+        const char *reply = mode == FRAME_WIFI ? (ok ? "PROVISION accepted; credentials volatile\r\n" : "PROVISION rejected\r\n") :
+            mode == FRAME_TAILNET ? (ok ? "TAILNET accepted; credentials volatile\r\n" : "TAILNET rejected\r\n") :
                                   (ok ? "MSH accepted; waiting for BLE\r\n" : "MSH rejected\r\n");
         (void)board_console_write(c,reply);
         return true;
     }
-    if (capture.used < sizeof(capture.hex)) capture.hex[capture.used++] = (char)byte;
-    else capture.overflow = true;
+    if (session->frame.used < sizeof(session->frame.hex)) session->frame.hex[session->frame.used++] = (char)byte;
+    else session->frame.overflow = true;
     return false;
 }
 
 static bool wifi_input(void *ctx, board_console_t *c, uint8_t byte)
 {
-    (void)ctx;
-    return feed_frame(c,byte,USB_WIFI);
+    return feed_frame(ctx,c,byte,FRAME_WIFI);
 }
 
 static bool tailnet_input(void *ctx, board_console_t *c, uint8_t byte)
 {
-    (void)ctx;
-    return feed_frame(c,byte,USB_TAILNET);
+    return feed_frame(ctx,c,byte,FRAME_TAILNET);
 }
 
 static bool msh_begin(void *ctx, board_console_t *c)
 {
-    (void)ctx;
-    return begin_frame(c,"MSH READY\r\n");
+    return begin_frame(ctx,c,"MSH READY\r\n");
 }
 
 static bool msh_input(void *ctx, board_console_t *c, uint8_t byte)
 {
-    (void)ctx;
-    return feed_frame(c,byte,USB_MSH);
+    return feed_frame(ctx,c,byte,FRAME_MSH);
 }
 
 static void arm(void *ctx, board_console_t *c)
@@ -144,12 +135,51 @@ static void arm(void *ctx, board_console_t *c)
     }
 }
 
+static int network_command(void *ctx, const board_net_request_t *request,
+                           board_net_line_fn emit, void *emit_ctx)
+{
+    board_admin_session_t *session = ctx;
+    if (!session) return -EPERM;
+    if (request->command == BOARD_NET_WIFI_SCAN) {
+        if (session->scan_ticket) return -EBUSY;
+        return board_network_scan_request(&session->scan_ticket);
+    }
+    return board_network_command(request,emit,emit_ctx);
+}
+
+void board_admin_ack(board_admin_session_t *session)
+{
+    if (session->scan_ticket) board_network_scan_acknowledged(session->scan_ticket);
+}
+
+struct scan_output { board_console_t *console; bool started; };
+
+static void scan_line(void *ctx, const char *line)
+{
+    struct scan_output *out = ctx;
+    if (!out->started) (void)board_console_write(out->console, "\r\n");
+    out->started = true;
+    (void)board_console_write(out->console, line);
+    (void)board_console_write(out->console, "\r\n");
+}
+
+bool board_admin_poll(board_admin_session_t *session, board_console_t *console)
+{
+    if (!board_console_poll(console)) return false;
+    if (!session->scan_ticket || console->capture_input || console->discard_capture_tail || console->len) return true;
+    struct scan_output out = {.console = console};
+    if (!board_network_scan_report(session->scan_ticket, scan_line, &out)) return true;
+    session->scan_ticket = 0;
+    return !out.started || board_console_prompt(console);
+}
+
 const board_console_hooks_t board_hooks = {
     .read_status = read_status, .version = version,
     .provision_begin = wifi_begin, .provision_input = wifi_input,
     .tailnet_begin = tailnet_begin, .tailnet_input = tailnet_input,
     .msh_begin = msh_begin, .msh_input = msh_input,
     .ble_arm = arm,
+    .network_command = network_command,
 };
 
 void app_main(void)
@@ -161,9 +191,14 @@ void app_main(void)
         ESP_LOGE(TAG,"cannot start USB console");
         return;
     }
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    /* Keep stdio logs and shell replies in the same TX ring. The default
+     * polling VFS writes straight to the FIFO and can split a queued reply. */
+    usb_serial_jtag_vfs_use_driver();
+#endif
     (void)version(NULL);
     board_console_shared_init(&board_shared,lock,unlock,shared_lock);
-    board_console_init(&usb,usb_write,NULL,BOARD_CONSOLE_PHYSICAL_USB,&board_shared,&board_hooks,NULL);
+    board_console_init(&usb,usb_write,NULL,BOARD_CONSOLE_PHYSICAL_USB,&board_shared,&board_hooks,&usb_admin);
     if (board_network_start()!=ESP_OK) ESP_LOGE(TAG,"network unavailable; USB shell remains active");
     ble_console_init();
     (void)board_console_prompt(&usb);
@@ -177,10 +212,15 @@ void app_main(void)
         }
         uint8_t bytes[64];
         int n = usb_serial_jtag_read_bytes(bytes,sizeof(bytes),pdMS_TO_TICKS(200));
-        if (n > 0 && !board_console_feed(&usb,bytes,n)) {
-            board_secret_clear(&capture,sizeof(capture));
-            board_console_init(&usb,usb_write,NULL,BOARD_CONSOLE_PHYSICAL_USB,&board_shared,&board_hooks,NULL);
-            (void)board_console_prompt(&usb);
+        const bool read_ok = n <= 0 || board_console_feed(&usb,bytes,n);
+        if (read_ok && n > 0) board_admin_ack(&usb_admin);
+        if (!read_ok || !board_admin_poll(&usb_admin, &usb)) {
+            const bool discard = usb.capture_input || usb.discard_capture_tail;
+            board_secret_clear(&usb_admin, sizeof(usb_admin));
+            board_secret_clear(&usb, sizeof(usb));
+            board_console_init(&usb,usb_write,NULL,BOARD_CONSOLE_PHYSICAL_USB,&board_shared,&board_hooks,&usb_admin);
+            usb.discard_capture_tail = discard;
+            if (!discard) (void)board_console_prompt(&usb);
         }
         board_secret_clear(bytes,sizeof(bytes));
     }

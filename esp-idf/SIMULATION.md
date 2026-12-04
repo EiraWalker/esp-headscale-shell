@@ -29,7 +29,11 @@ bash esp-idf/tests/run_sim.sh lab
 
 The lab starts a temporary Headscale controller with its own certificate, DNS, and NTP. The isolated network has no default route. The lab creates its own pre-auth key and compares the guest's Tailnet address with the controller record. Read the `summary.json` path printed at the end. Re-run `lab-build` after source changes or when the lab certificate expires. Do not install the lab CA or flash the lab image on hardware.
 
-Use `bash esp-idf/tests/run_sim.sh lab peers` to also test Telnet and HTTP through separate allowed and denied peers. A `tailscale status --json` timeout is a failed peer run, even if the guest enrolled. The `lab` command alone does not test the WireGuard application path.
+Use `bash esp-idf/tests/run_sim.sh lab native` to drive `wifi` and `headscale` through the guest USB shell. This mode uses disposable credentials and does not enable remote listeners.
+
+Use `bash esp-idf/tests/run_sim.sh lab identity` to check that a fresh guest without a PreAuthKey asks for one, then enrolls and reconnects without the key, including after a virtual reboot. The test discards its writable flash copy and database and saves only the acceptance receipt in the worktree.
+
+Use `bash esp-idf/tests/run_sim.sh lab peers` to verify `headscale peers` with two enrolled nodes, then test Telnet, HTTP, and the admitted peer's admin commands over WireGuard. Enrollment or peer discovery alone does not pass the application checks. The `lab` command alone does not test the WireGuard application path.
 
 ## Open a simulator on an existing Headscale site
 
@@ -46,7 +50,7 @@ bash esp-idf/tests/run_sim.sh site --login-server https://headscale.example.net 
 
 The guest enrolls as `esp32s3-shell-sim` with its own identity. By default, the launcher stores the virtual flash in `$HOME/.cache/zephyr-esp-idf/site-node/`. Keep this state private. The launcher rejects state from another controller or firmware image. To test a different controller or image, select a new private Linux directory with `--state` and use a new key. Keep the original state if you still need the original node.
 
-The virtual USB console is not a Telnet test. The launcher does not modify Headscale ACLs. A remote client needs both a site ACL that permits traffic and a matching `--allow-peer` address on the simulator.
+The virtual USB console is not a Telnet test. The launcher does not modify Headscale ACLs. MicroLink does not enforce controller ACLs or grants. The simulator's application listener instead admits the single explicitly configured `--allow-peer` Tailnet IPv4 on the WireGuard interface. An admitted Tailnet Shell has USB-equivalent command permissions; the client's own site policy can still prevent it from making the connection.
 
 ## Related references
 
