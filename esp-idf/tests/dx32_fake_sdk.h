@@ -46,6 +46,9 @@ struct ble_npl_eventq *nimble_port_get_dflt_eventq(void);
 typedef struct { uint8_t type, val[6]; } ble_addr_t;
 typedef struct { uint8_t type; } ble_uuid_t;
 typedef struct { ble_uuid_t u; uint16_t value; } ble_uuid16_t;
+#define BLE_UUID_TYPE_128 128
+typedef struct { ble_uuid_t u; uint8_t value[16]; } ble_uuid128_t;
+typedef union { ble_uuid_t u; ble_uuid16_t u16; ble_uuid128_t u128; } ble_uuid_any_t;
 #define BLE_UUID16_INIT(x) {.u = {16}, .value = (x)}
 int ble_uuid_cmp(const ble_uuid_t *, const ble_uuid_t *);
 struct os_mbuf { const uint8_t *bytes; size_t len; };
@@ -92,9 +95,9 @@ int ble_sm_inject_io(uint16_t, struct ble_sm_io *);
 int ble_store_clear(void);
 
 struct ble_gatt_error { int status; uint16_t att_handle; };
-struct ble_gatt_svc { uint16_t start_handle, end_handle; ble_uuid16_t uuid; };
-struct ble_gatt_chr { uint16_t def_handle, val_handle; uint8_t properties; ble_uuid16_t uuid; };
-struct ble_gatt_dsc { uint16_t handle; ble_uuid16_t uuid; };
+struct ble_gatt_svc { uint16_t start_handle, end_handle; ble_uuid_any_t uuid; };
+struct ble_gatt_chr { uint16_t def_handle, val_handle; uint8_t properties; ble_uuid_any_t uuid; };
+struct ble_gatt_dsc { uint16_t handle; ble_uuid_any_t uuid; };
 struct ble_gatt_attr { uint16_t handle; struct os_mbuf *om; };
 typedef int ble_gatt_disc_svc_fn(uint16_t, const struct ble_gatt_error *,
                                 const struct ble_gatt_svc *, void *);
@@ -102,6 +105,9 @@ typedef int ble_gatt_chr_fn(uint16_t, const struct ble_gatt_error *, const struc
 typedef int ble_gatt_dsc_fn(uint16_t, const struct ble_gatt_error *, uint16_t,
                            const struct ble_gatt_dsc *, void *);
 typedef int ble_gatt_attr_fn(uint16_t, const struct ble_gatt_error *, struct ble_gatt_attr *, void *);
+typedef int ble_gatt_mtu_fn(uint16_t, const struct ble_gatt_error *, uint16_t, void *);
+int ble_gattc_exchange_mtu(uint16_t, ble_gatt_mtu_fn *, void *);
+uint16_t ble_att_mtu(uint16_t);
 int ble_gattc_disc_svc_by_uuid(uint16_t, const ble_uuid_t *, ble_gatt_disc_svc_fn *, void *);
 int ble_gattc_disc_all_chrs(uint16_t, uint16_t, uint16_t, ble_gatt_chr_fn *, void *);
 int ble_gattc_disc_all_dscs(uint16_t, uint16_t, uint16_t, ble_gatt_dsc_fn *, void *);

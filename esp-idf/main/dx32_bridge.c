@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "dx32_bridge.h"
+#include "gatt_tunnel.h"
 #include "ble_console.h"
 
 #include <errno.h>
@@ -15,31 +16,34 @@
 #include "nimble/nimble_port.h"
 
 #if !CONFIG_BT_NIMBLE_SM_SC || CONFIG_BT_NIMBLE_SM_LEGACY || CONFIG_BT_NIMBLE_SM_SC_DEBUG_KEYS || CONFIG_BT_NIMBLE_NVS_PERSIST
-#error "DX32 requires non-persistent, non-debug Secure Connections only"
+#error "GATT tunnel requires non-persistent, non-debug Secure Connections only"
 #endif
 #if CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT || CONFIG_BT_NIMBLE_EATT_CHAN_NUM
-#error "DX32 requires no NimBLE connection reattempts and a single fixed ATT bearer"
+#error "GATT tunnel requires no NimBLE connection reattempts and a single fixed ATT bearer"
 #endif
-_Static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS == 1, "DX32 shares one BLE link");
+_Static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS == 1, "GATT tunnel shares one BLE link");
 
 #define CONNECT_MS 8000U
 #define SETUP_MS 60000U
 #define CLOSE_RETRY_MS 200U
 #define NO_RSP_PACE_US 50000LL
 #define MAX_IO_MS 5000U
-#define ATT_PAYLOAD 20U
-#define RX_CAP 512U
+#define DEFAULT_ATT_PAYLOAD 20U
+#define MAX_ATT_PAYLOAD 512U
+#define LEGACY_RX_CAP 512U
+#define RX_CAP 2048U
 #define PASSKEY_COUNT 1000000U
 
-/* DX32-PM1AT manual V1.1: module -> ESP is FFE2, ESP -> module is FFE1. */
-static const ble_uuid16_t service_uuid = BLE_UUID16_INIT(0xffe0);
-static const ble_uuid16_t module_rx_uuid = BLE_UUID16_INIT(0xffe1);
-static const ble_uuid16_t module_tx_uuid = BLE_UUID16_INIT(0xffe2);
+struct gatt_profile {
+    ble_uuid_any_t service, tx, rx;
+    uint16_t port;
+    bool legacy;
+};
 static const ble_uuid16_t cccd_uuid = BLE_UUID16_INIT(0x2902);
 
 /* Only the NimBLE host task drives GAP/ATT and touches host. Application
  * tasks share a small mailbox; no lock is held across a NimBLE call or wait. */
-enum phase { IDLE, CONNECTING, SECURING, SERVICE, CHARS, DESCRIPTOR, SUBSCRIBE, STREAM, CLOSING };
+enum phase { IDLE, CONNECTING, SECURING, EXCHANGE_MTU, SERVICE, CHARS, DESCRIPTOR, SUBSCRIBE, STREAM, CLOSING };
 enum tx_state { TX_EMPTY, TX_QUEUED, TX_PENDING, TX_ACK };
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static struct ble_npl_event host_work;
@@ -51,16 +55,19 @@ static struct {
     uintptr_t epoch;
     int64_t setup_deadline;
     ble_addr_t peer;
-    uint16_t conn, start, end, last_chr, module_rx, module_tx, tx_desc_end, cccd;
+    struct gatt_profile profile;
+    uint16_t conn, start, end, last_chr, module_rx, module_tx, tx_desc_end, cccd, write_decl;
     bool with_response;
 } host = {.conn = BLE_HS_CONN_HANDLE_NONE};
 static struct {
     bool active, ready, stopping;
     uintptr_t epoch;
     ble_addr_t peer;
+    struct gatt_profile profile;
     bool allow_unsecured;
     uint32_t passkey_plus_one;
-    uint8_t rx[RX_CAP], tx[ATT_PAYLOAD];
+    size_t tx_payload;
+    uint8_t rx[RX_CAP], tx[MAX_ATT_PAYLOAD];
     size_t rx_head, rx_len, tx_len;
     enum tx_state tx_state;
     int64_t tx_deadline, tx_allowed_at;
@@ -129,7 +136,7 @@ static int service_result(uint16_t conn, const struct ble_gatt_error *error,
         return 0;
     }
     if (!error->status && svc && !host.start && svc->start_handle &&
-        svc->start_handle < svc->end_handle && !ble_uuid_cmp(&svc->uuid.u, &service_uuid.u)) {
+        svc->start_handle < svc->end_handle && !ble_uuid_cmp(&svc->uuid.u, &host.profile.service.u)) {
         host.start = svc->start_handle;
         host.end = svc->end_handle;
     } else if (error->status == BLE_HS_EDONE && host.start) {
@@ -158,19 +165,20 @@ static int char_result(uint16_t conn, const struct ble_gatt_error *error,
         return 0;
     }
     host.last_chr = chr->val_handle;
-    /* Discovery is ordered by handle. Bound FFE2's descriptors by the *next*
+    /* Discovery is ordered by handle. Bound the notification characteristic's descriptors by the *next*
      * characteristic declaration, including unrelated characteristics. */
     if (host.module_tx && host.tx_desc_end == host.end) {
         host.tx_desc_end = chr->def_handle - 1;
     }
-    if (!ble_uuid_cmp(&chr->uuid.u, &module_rx_uuid.u)) {
+    if (!ble_uuid_cmp(&chr->uuid.u, &host.profile.tx.u)) {
         if (host.module_rx || !(chr->properties & (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP))) {
             close_link();
         } else {
+            host.write_decl = chr->def_handle;
             host.module_rx = chr->val_handle;
             host.with_response = (chr->properties & BLE_GATT_CHR_PROP_WRITE) != 0;
         }
-    } else if (!ble_uuid_cmp(&chr->uuid.u, &module_tx_uuid.u)) {
+    } else if (!ble_uuid_cmp(&chr->uuid.u, &host.profile.rx.u)) {
         if (host.module_tx || !(chr->properties & BLE_GATT_CHR_PROP_NOTIFY)) {
             close_link();
         } else {
@@ -215,7 +223,10 @@ static int subscribe_result(uint16_t conn, const struct ble_gatt_error *error,
     }
     ble_npl_callout_stop(&timer);
     host.phase = STREAM;
+    const uint16_t mtu = host.profile.legacy ? 0 : ble_att_mtu(host.conn);
     portENTER_CRITICAL(&lock);
+    const size_t payload = mtu > 3 ? mtu - 3U : DEFAULT_ATT_PAYLOAD;
+    io.tx_payload = payload < MAX_ATT_PAYLOAD ? payload : MAX_ATT_PAYLOAD;
     io.ready = !io.stopping;
     portEXIT_CRITICAL(&lock);
     return 0;
@@ -252,10 +263,13 @@ static int command_barrier_result(uint16_t conn, const struct ble_gatt_error *er
 {
     if (callback_current(conn, arg, STREAM)) {
         uint8_t config[2];
-        ack_write(!error->status && attr && attr->handle == host.cccd && attr->om &&
-                  OS_MBUF_PKTLEN(attr->om) == sizeof(config) &&
-                  !os_mbuf_copydata(attr->om, 0, sizeof(config), config) &&
-                  config[0] == 1 && config[1] == 0 && authorized(), true);
+        const bool ok = !error->status && attr && attr->om &&
+            attr->handle == (host.profile.legacy ? host.cccd : host.write_decl);
+        const size_t len = ok ? OS_MBUF_PKTLEN(attr->om) : 0;
+        const bool barrier = host.profile.legacy ?
+            len == sizeof(config) && !os_mbuf_copydata(attr->om, 0, sizeof(config), config) &&
+                config[0] == 1 && config[1] == 0 : len == 5 || len == 19;
+        ack_write(ok && barrier && authorized(), true);
     }
     return 0;
 }
@@ -283,7 +297,8 @@ static void recv_notification(const struct ble_gap_event *event)
     if (!io.stopping) {
         size_t tail = (io.rx_head + io.rx_len) % RX_CAP;
         size_t first = len < RX_CAP - tail ? len : RX_CAP - tail;
-        overflow = len > RX_CAP - io.rx_len || os_mbuf_copydata(om, 0, first, io.rx + tail) ||
+        const size_t capacity = host.profile.legacy ? LEGACY_RX_CAP : RX_CAP;
+        overflow = len > capacity - io.rx_len || os_mbuf_copydata(om, 0, first, io.rx + tail) ||
             (len > first && os_mbuf_copydata(om, first, len - first, io.rx));
         if (!overflow) {
             io.rx_len += len;
@@ -291,7 +306,7 @@ static void recv_notification(const struct ble_gap_event *event)
     }
     portEXIT_CRITICAL(&lock);
     if (overflow) {
-        close_link(); /* Do not silently drop shell bytes and continue. */
+        close_link(); /* Do not silently drop stream bytes and continue. */
     }
 }
 
@@ -383,7 +398,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 portENTER_CRITICAL(&lock);
                 io.passkey_plus_one = 0;
                 portEXIT_CRITICAL(&lock);
-                next_phase(SERVICE);
+                next_phase(host.profile.legacy ? SERVICE : EXCHANGE_MTU);
             }
         }
         break;
@@ -428,7 +443,7 @@ static void process_close(void)
 
 static void process_write(void)
 {
-    uint8_t data[ATT_PAYLOAD];
+    uint8_t data[MAX_ATT_PAYLOAD];
     size_t len = 0;
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&lock);
@@ -468,12 +483,26 @@ static void process_write(void)
          * never submit the next command until the peer has answered it. */
         rc = ble_gattc_write_no_rsp_flat(host.conn, host.module_rx, data, len);
         if (!rc) {
-            rc = ble_gattc_read(host.conn, host.cccd, command_barrier_result, arg);
+            /* A generic peer need not expose a readable CCCD. Read the
+             * standard characteristic declaration, not application data. */
+            rc = ble_gattc_read(host.conn, host.profile.legacy ? host.cccd : host.write_decl,
+                                command_barrier_result, arg);
         }
     }
     if (rc) {
         close_link();
     }
+}
+
+static int mtu_result(uint16_t conn, const struct ble_gatt_error *error, uint16_t mtu, void *arg)
+{
+    (void)error;
+    (void)mtu;
+    if (callback_current(conn, arg, EXCHANGE_MTU)) {
+        /* An unsupported exchange leaves the default ATT MTU usable. */
+        next_phase(SERVICE);
+    }
+    return 0;
 }
 
 static void run_host(struct ble_npl_event *event)
@@ -485,6 +514,7 @@ static void run_host(struct ble_npl_event *event)
     if (active && host.phase == IDLE) {
         host.epoch = io.epoch;
         host.peer = io.peer;
+        host.profile = io.profile;
         host.allow_unsecured = io.allow_unsecured;
     }
     portEXIT_CRITICAL(&lock);
@@ -538,8 +568,15 @@ static void run_host(struct ble_npl_event *event)
             rc = 0;
         }
         break;
+    case EXCHANGE_MTU:
+        if (!authorized()) {
+            close_link();
+        } else if (ble_gattc_exchange_mtu(host.conn, mtu_result, arg)) {
+            next_phase(SERVICE);
+        }
+        break;
     case SERVICE:
-        rc = ble_gattc_disc_svc_by_uuid(host.conn, &service_uuid.u, service_result, arg);
+        rc = ble_gattc_disc_svc_by_uuid(host.conn, &host.profile.service.u, service_result, arg);
         break;
     case CHARS:
         rc = ble_gattc_disc_all_chrs(host.conn, host.start, host.end, char_result, arg);
@@ -574,25 +611,87 @@ static int hex_nibble(char c)
     return -1;
 }
 
-int dx32_bridge_start(const char *addr, bool random, bool allow_unsecured)
+static size_t bounded_length(const char *text, size_t limit)
 {
-    if (!addr || strlen(addr) != 17) {
-        return -EINVAL;
+    size_t n = 0;
+    while (n < limit && text[n]) ++n;
+    return n;
+}
+
+static bool parse_peer(const char *addr, bool random, ble_addr_t *peer)
+{
+    if (!addr || bounded_length(addr, 18) != 17) {
+        return false;
     }
-    ble_addr_t peer = {.type = random ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC};
-    for (unsigned i = 0; i < sizeof(peer.val); ++i) {
+    peer->type = random ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+    for (unsigned i = 0; i < sizeof(peer->val); ++i) {
         int hi = hex_nibble(addr[i * 3]);
         int lo = hex_nibble(addr[i * 3 + 1]);
         if (hi < 0 || lo < 0 || (i != 5 && addr[i * 3 + 2] != ':')) {
-            return -EINVAL;
+            return false;
         }
-        peer.val[5 - i] = (hi << 4) | lo;
+        peer->val[5 - i] = (hi << 4) | lo;
     }
     const uint8_t zero[6] = {0}, all_ff[6] = {255, 255, 255, 255, 255, 255};
-    if (!memcmp(peer.val, zero, sizeof(zero)) || !memcmp(peer.val, all_ff, sizeof(all_ff)) ||
-        (random && (peer.val[5] & 0xc0) == 0x80)) {
-        return -EINVAL;
+    return memcmp(peer->val, zero, sizeof(zero)) && memcmp(peer->val, all_ff, sizeof(all_ff)) &&
+           (!random || (peer->val[5] & 0xc0) != 0x80);
+}
+
+static bool parse_uuid(const char *text, ble_uuid_any_t *out)
+{
+    const size_t n = bounded_length(text, GATT_TUNNEL_UUID_TEXT_SIZE);
+    const uint8_t base[16] = {0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
+                              0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t bytes[16];
+    if (n == 4 || n == 8) {
+        memcpy(bytes, base, sizeof(bytes));
+        for (size_t i = 0; i < n; i += 2) {
+            int hi = hex_nibble(text[i]), lo = hex_nibble(text[i + 1]);
+            if (hi < 0 || lo < 0) return false;
+            bytes[12 + (n - i) / 2 - 1] = (hi << 4) | lo;
+        }
+    } else if (n == 36) {
+        for (size_t i = 0, byte = sizeof(bytes); i < n;) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (text[i++] != '-') return false;
+            }
+            int hi = hex_nibble(text[i++]), lo = hex_nibble(text[i++]);
+            if (hi < 0 || lo < 0) return false;
+            bytes[--byte] = (hi << 4) | lo;
+        }
+    } else {
+        return false;
     }
+    if (!memcmp(bytes, base, 12) && !bytes[14] && !bytes[15]) {
+        out->u16 = (ble_uuid16_t)BLE_UUID16_INIT(bytes[12] | (uint16_t)bytes[13] << 8);
+    } else {
+        out->u128.u.type = BLE_UUID_TYPE_128;
+        memcpy(out->u128.value, bytes, sizeof(bytes));
+    }
+    return true;
+}
+
+static bool parse_config(const gatt_tunnel_config_t *config, ble_addr_t *peer, struct gatt_profile *profile)
+{
+    if (!config || !config->port || config->port == 23 || config->port == 80 ||
+        !parse_peer(config->address, config->random_address, peer) ||
+        !parse_uuid(config->service, &profile->service) || !parse_uuid(config->tx, &profile->tx) ||
+        !parse_uuid(config->rx, &profile->rx) || !ble_uuid_cmp(&profile->tx.u, &profile->rx.u)) {
+        return false;
+    }
+    profile->port = config->port;
+    return true;
+}
+
+bool gatt_tunnel_validate(const gatt_tunnel_config_t *config)
+{
+    ble_addr_t peer;
+    struct gatt_profile profile = {0};
+    return parse_config(config, &peer, &profile);
+}
+
+static int start_profile(ble_addr_t peer, const struct gatt_profile *profile, bool allow_unsecured)
+{
     int rc = ble_console_radio_acquire();
     if (rc) {
         return rc;
@@ -611,6 +710,7 @@ int dx32_bridge_start(const char *addr, bool random, bool allow_unsecured)
         ++io.epoch; /* Zero is never a claimable session. */
     }
     io.peer = peer;
+    io.profile = *profile;
     io.allow_unsecured = allow_unsecured;
     io.active = true;
     io.stopping = false;
@@ -618,6 +718,32 @@ int dx32_bridge_start(const char *addr, bool random, bool allow_unsecured)
     portEXIT_CRITICAL(&lock);
     wake_host();
     return 0;
+}
+
+int gatt_tunnel_start(const gatt_tunnel_config_t *config)
+{
+    ble_addr_t peer;
+    struct gatt_profile profile = {0};
+    return parse_config(config, &peer, &profile) ? start_profile(peer, &profile, false) : -EINVAL;
+}
+
+uint16_t gatt_tunnel_port(uintptr_t session)
+{
+    portENTER_CRITICAL(&lock);
+    uint16_t port = io.ready && io.epoch == session ? io.profile.port : 0;
+    portEXIT_CRITICAL(&lock);
+    return port;
+}
+
+int dx32_bridge_start(const char *addr, bool random, bool allow_unsecured)
+{
+    /* Legacy one-shot arm: retain its profile, 20-byte cap and security opt-in. */
+    const struct gatt_profile profile = {
+        .service.u16 = BLE_UUID16_INIT(0xffe0), .tx.u16 = BLE_UUID16_INIT(0xffe1),
+        .rx.u16 = BLE_UUID16_INIT(0xffe2), .port = GATT_TUNNEL_DEFAULT_PORT, .legacy = true,
+    };
+    ble_addr_t peer;
+    return parse_peer(addr, random, &peer) ? start_profile(peer, &profile, allow_unsecured) : -EINVAL;
 }
 
 bool dx32_bridge_active(void)
@@ -722,7 +848,7 @@ int dx32_bridge_write_for(uintptr_t session, const uint8_t *data, size_t len, ui
     if (!len || !data) {
         return len ? -EINVAL : 0;
     }
-    size_t count = len < ATT_PAYLOAD ? len : ATT_PAYLOAD;
+    size_t count = 0;
     int64_t deadline = io_deadline(timeout_ms);
     bool submitted = false;
     portENTER_CRITICAL(&lock);
@@ -753,6 +879,7 @@ int dx32_bridge_write_for(uintptr_t session, const uint8_t *data, size_t len, ui
         }
         bool queue = !submitted && now >= io.tx_allowed_at;
         if (queue) {
+            count = len < io.tx_payload ? len : io.tx_payload;
             memcpy(io.tx, data, count);
             io.tx_len = count;
             io.tx_deadline = deadline;

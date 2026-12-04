@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "dx32_bridge.h"
+#include "gatt_tunnel.h"
 #include "dx32_fake_sdk.h"
 #include <assert.h>
 #include <errno.h>
@@ -22,10 +23,13 @@ static struct { ble_gatt_dsc_fn *fn; void *arg; } dsc;
 static struct { ble_gatt_attr_fn *fn; void *arg; uint16_t handle; } wr;
 static const uint16_t link = 7;
 static unsigned write_count, response_count, no_response_count;
-static uint8_t output[128];
+static uint8_t output[1024];
 static size_t output_len;
 static bool auto_respond, respond_to_barrier, stop_during_auth, fail_alarm_alloc = true;
 static unsigned resets, barriers;
+static bool generic;
+static const ble_uuid_any_t custom_service = {.u128 = {{BLE_UUID_TYPE_128},
+    {0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xd6, 0x88, 0xc8, 0x49, 0x2b, 0x0a, 0x87, 0x4f, 0x9d, 0x3b}}};
 
 static void drain(void)
 {
@@ -134,7 +138,11 @@ int ble_sm_inject_io(uint16_t conn, struct ble_sm_io *io)
 }
 int ble_uuid_cmp(const ble_uuid_t *a, const ble_uuid_t *b)
 {
-    assert(a->type == 16 && b->type == 16);
+    if (a->type != b->type) return 1;
+    if (a->type == BLE_UUID_TYPE_128) {
+        return memcmp(((const ble_uuid128_t *)a)->value, ((const ble_uuid128_t *)b)->value, 16);
+    }
+    assert(a->type == 16);
     return ((const ble_uuid16_t *)a)->value != ((const ble_uuid16_t *)b)->value;
 }
 int os_mbuf_copydata(const struct os_mbuf *om, int offset, int len, void *dst)
@@ -143,9 +151,15 @@ int os_mbuf_copydata(const struct os_mbuf *om, int offset, int len, void *dst)
     memcpy(dst, om->bytes + offset, (size_t)len);
     return 0;
 }
+uint16_t ble_att_mtu(uint16_t conn) { assert(conn == link); return 64; }
+int ble_gattc_exchange_mtu(uint16_t conn, ble_gatt_mtu_fn *cb, void *arg)
+{
+    assert(conn == link); cb(conn, &(struct ble_gatt_error){0}, 64, arg); return 0;
+}
 int ble_gattc_disc_svc_by_uuid(uint16_t conn, const ble_uuid_t *uuid, ble_gatt_disc_svc_fn *fn, void *arg)
 {
-    assert(conn == link && !ble_uuid_cmp(uuid, &(ble_uuid16_t)BLE_UUID16_INIT(0xffe0).u));
+    assert(conn == link && !ble_uuid_cmp(uuid, generic ? &custom_service.u :
+           &(ble_uuid16_t)BLE_UUID16_INIT(0xffe0).u));
     svc.fn = fn;
     svc.arg = arg;
     return 0;
@@ -166,7 +180,7 @@ int ble_gattc_disc_all_dscs(uint16_t conn, uint16_t start, uint16_t end, ble_gat
 }
 static void collect(const void *data, uint16_t len)
 {
-    assert(len <= 20 && len <= sizeof(output) - output_len);
+    assert(len <= (generic ? 61 : 20) && len <= sizeof(output) - output_len);
     memcpy(output + output_len, data, len);
     output_len += len;
     ++write_count;
@@ -279,14 +293,15 @@ static void stop_recovers_termination_failure(void)
 static void service(int status, uint16_t start, uint16_t end)
 {
     assert(svc.fn);
-    const struct ble_gatt_svc item = {start, end, BLE_UUID16_INIT(0xffe0)};
+    const struct ble_gatt_svc item = {start, end, generic ? custom_service :
+                                      (ble_uuid_any_t){.u16 = BLE_UUID16_INIT(0xffe0)}};
     assert(svc.fn(link, &(struct ble_gatt_error){status, 0}, status ? NULL : &item, svc.arg) == 0);
 }
 
 static void characteristic(uint16_t uuid, uint8_t props, uint16_t def, uint16_t value)
 {
     assert(chr.fn);
-    const struct ble_gatt_chr item = {def, value, props, BLE_UUID16_INIT(uuid)};
+    const struct ble_gatt_chr item = {def, value, props, {.u16 = BLE_UUID16_INIT(uuid)}};
     assert(chr.fn(link, &(struct ble_gatt_error){0}, &item, chr.arg) == 0);
 }
 
@@ -308,7 +323,7 @@ static void browse(uint8_t write_props)
 
 static void descriptor(int status, uint16_t handle)
 {
-    const struct ble_gatt_dsc item = {handle, BLE_UUID16_INIT(0x2902)};
+    const struct ble_gatt_dsc item = {handle, {.u16 = BLE_UUID16_INIT(0x2902)}};
     assert(dsc.fn(link, &(struct ble_gatt_error){status, 0}, 14, status ? NULL : &item, dsc.arg) == 0);
 }
 
@@ -573,6 +588,73 @@ static void replay_msh(int count, char **files)
     printf("DX32 MSH replay PASS: %d real UART captures through scripted GATT\n", count / 2);
 }
 
+static void generic_config(void)
+{
+    gatt_tunnel_config_t config = {.address = "C1:20:00:00:00:01", .random_address = true,
+        .service = "3b9d4f87-0a2b-49c8-88d6-112233445566", .tx = "fFa1", .rx = "ffA2",
+        .port = 4324};
+    assert(gatt_tunnel_validate(&config));
+    strcpy(config.rx, "0000ffa1-0000-1000-8000-00805f9b34fb");
+    assert(!gatt_tunnel_validate(&config));
+    strcpy(config.rx, "gg01");
+    assert(!gatt_tunnel_validate(&config));
+    strcpy(config.rx, "0000ffa2-0000-1000-8000-00805f9b34fb");
+    assert(gatt_tunnel_validate(&config));
+    config.port = 80;
+    assert(!gatt_tunnel_validate(&config));
+    assert(gatt_tunnel_start(&config) == -EINVAL);
+    assert(!gatt_tunnel_port(0));
+    config.port = 4324;
+    generic = true;
+    svc.fn = NULL;
+    chr.fn = NULL;
+    dsc.fn = NULL;
+    wr.fn = NULL;
+    assert(gatt_tunnel_start(&config) == 0);
+    drain();
+    assert(requested.type == BLE_ADDR_RANDOM && requested.val[5] == 0xc1);
+    dialing = false;
+    connected = true;
+    security = (struct ble_gap_sec_state){0};
+    struct ble_gap_event event = {.type = BLE_GAP_EVENT_CONNECT, .connect = {0, link}};
+    gap.fn(&event, gap.arg);
+    drain();
+    assert(!svc.fn && !dx32_bridge_ready());
+    event = (struct ble_gap_event){.type = BLE_GAP_EVENT_PASSKEY_ACTION, .passkey = {link, {BLE_SM_IOACT_DISP}}};
+    gap.fn(&event, gap.arg);
+    security = (struct ble_gap_sec_state){1, 1, 16};
+    encryption_event(0);
+    service(0, 10, 19);
+    service(BLE_HS_EDONE, 0, 0);
+    drain();
+    characteristic(0xffa1, BLE_GATT_CHR_PROP_WRITE, 11, 12);
+    characteristic(0xffa2, BLE_GATT_CHR_PROP_NOTIFY, 13, 14);
+    characteristic(0xffe3, BLE_GATT_CHR_PROP_NOTIFY, 17, 18);
+    chr.fn(link, &(struct ble_gatt_error){BLE_HS_EDONE, 0}, NULL, chr.arg);
+    drain();
+    subscribe();
+    assert(!gatt_tunnel_port(dx32_bridge_session()));
+    ack(0);
+    uintptr_t epoch = dx32_bridge_session();
+    assert(epoch && gatt_tunnel_port(epoch) == 4324);
+    uint8_t tx[256], rx[256];
+    for (size_t i = 0; i < sizeof(tx); ++i) tx[i] = (uint8_t)i;
+    auto_respond = true;
+    output_len = 0;
+    for (size_t sent = 0; sent < sizeof(tx);) {
+        notify(gap.fn, gap.arg, 14, false, tx + sent, 1);
+        const int n = dx32_bridge_write(tx + sent, sizeof(tx) - sent, 10);
+        assert(n == (sent < 244 ? 61 : 12));
+        assert(dx32_bridge_read(rx + sent, 1, 0) == 1 && rx[sent] == tx[sent]);
+        sent += n;
+    }
+    assert(output_len == sizeof(tx) && !memcmp(output, tx, sizeof(tx)));
+    auto_respond = false;
+    disconnect_peer();
+    assert(!gatt_tunnel_port(epoch));
+    generic = false;
+}
+
 int main(int argc, char **argv)
 {
     address_lease_cancel();
@@ -582,6 +664,8 @@ int main(int argc, char **argv)
     unique_characteristics_and_descriptor_bounds();
     bytes_writes_and_connection_epochs();
     puts("DX32 address, security, discovery, byte stream, pacing, teardown and epoch contract passed");
+    generic_config();
+    puts("Custom GATT UUID, authenticated admission, MTU and port contract passed");
     if (argc > 1) replay_msh(argc - 1, argv + 1);
     return 0;
 }
